@@ -3494,7 +3494,7 @@ async function send(){
   $('#chat').appendChild(holder);
   const live=holder.querySelector('#live');
   busy=true; $('#send').disabled=true; let acc='';
-  const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0;
+  const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0, ttftOverride=null;
   try{
     const r=await fetch(API+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({instance:CUR,messages:CHAT,stream:true,advanced:ADVPERM,stream_options:{include_usage:true}})});
@@ -3517,6 +3517,12 @@ async function send(){
         }
         if(jj.usage) usage=jj.usage;
         if(jj.timings) timings=jj.timings;
+        if(jj.moestrata_stats){
+          const s=jj.moestrata_stats;
+          timings=Object.assign({}, timings||{}, s);
+          usage=Object.assign({}, usage||{}, {prompt_tokens:s.prompt_tokens, completion_tokens:s.completion_tokens});
+          if(s.ttft>0) ttftOverride=s.ttft;
+        }
         const d=jj.choices?.[0]?.delta||{};
         if(d.content && firstAt===null) firstAt=performance.now();
         if(d.content){ acc+=d.content; live.textContent=acc; live.classList.add('streaming');
@@ -3533,7 +3539,7 @@ async function send(){
   if(!acc.trim()) acc='（这一轮没有返回内容）';
   const endAt=performance.now();
   const tokens = usage?.completion_tokens ?? timings?.predicted_n ?? Math.max(1, Math.round(acc.length/1.7));
-  const ttft = ((firstAt??endAt)-t0)/1000;
+  const ttft = ttftOverride!=null ? ttftOverride : ((firstAt??endAt)-t0)/1000;
   const genS = Math.max(0.05,(endAt-(firstAt??endAt))/1000);
   let tps = null;
   let decS = genS;

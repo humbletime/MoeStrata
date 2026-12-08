@@ -77,7 +77,8 @@ function create() {
     },
   });
   win.setIcon(ICON);
-  win.loadURL(process.env.LM_AGENT_URL || `http://127.0.0.1:${PORT}/`);
+  const __ui = (process.env.LM_AGENT_URL || `http://127.0.0.1:${PORT}/`) + '?ui=' + Date.now();
+  win.webContents.session.clearCache().catch(() => {}).finally(() => win.loadURL(__ui));
   win.webContents.on('did-finish-load', () => {
     try {
       const code = fs.readFileSync(path.join(__dirname, 'winctl-fallback.js'), 'utf8');

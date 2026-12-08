@@ -3693,6 +3693,10 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap();
     let mut events: Vec<Value> = vec![];
     let mut content = String::new();
+    let mut tot_prompt_n: u64 = 0; let mut tot_pred_n: u64 = 0;
+    let mut tot_prompt_ms: f64 = 0.0; let mut tot_pred_ms: f64 = 0.0;
+    let mut tot_cache: u64 = 0; let mut last_prompt_tokens: u64 = 0;
+    let mut ttft: f64 = 0.0; let mut calls = 0usize;
     for _ in 0..5 {
         let body = json!({"model": model, "messages": msgs, "tools": agent_tools(),
             "tool_choice": "auto", "max_tokens": 2048, "stream": false});
@@ -3705,6 +3709,19 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
             return (code, Json(json!({"error": format!("该模型可能不支持工具调用：{text}")}))).into_response();
         }
         let v: Value = resp.json().await.unwrap_or(json!({}));
+        calls += 1;
+        if let Some(t) = v.get("timings") {
+            let pn = t["prompt_n"].as_u64().unwrap_or(0);
+            let dn = t["predicted_n"].as_u64().unwrap_or(0);
+            let pms = t["prompt_ms"].as_f64().unwrap_or(0.0);
+            let dms = t["predicted_ms"].as_f64().unwrap_or(0.0);
+            tot_prompt_n += pn; tot_pred_n += dn; tot_prompt_ms += pms; tot_pred_ms += dms;
+            tot_cache += t["cache_n"].as_u64().unwrap_or(0);
+            if calls == 1 { ttft = pms / 1000.0; }
+        }
+        if let Some(u) = v.get("usage") {
+            last_prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(last_prompt_tokens);
+        }
         let msg = v["choices"][0]["message"].clone();
         if let Some(c) = msg["content"].as_str() { if !c.is_empty() { content.push_str(c); } }
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -3736,6 +3753,22 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
     for chunk in chars.chunks(160) {
         let t: String = chunk.iter().collect();
         out.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":t}}]})));
+    }
+    if calls > 0 {
+        let stats = json!({"moestrata_stats": {
+            "ttft": ttft,
+            "prompt_tokens": last_prompt_tokens,
+            "completion_tokens": tot_pred_n,
+            "predicted_n": tot_pred_n,
+            "predicted_ms": tot_pred_ms,
+            "prompt_n": tot_prompt_n,
+            "prompt_ms": tot_prompt_ms,
+            "prompt_per_second": if tot_prompt_ms > 0.0 { tot_prompt_n as f64 * 1000.0 / tot_prompt_ms } else { 0.0 },
+            "predicted_per_second": if tot_pred_ms > 0.0 { tot_pred_n as f64 * 1000.0 / tot_pred_ms } else { 0.0 },
+            "cache_n": tot_cache,
+            "advanced": true
+        }});
+        out.push_str(&format!("data: {}\n\n", stats));
     }
     out.push_str("data: [DONE]\n\n");
     Response::builder().status(StatusCode::OK)
