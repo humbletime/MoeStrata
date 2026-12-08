@@ -63,12 +63,18 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
 .tb-brand{width:var(--rail-w);flex:none;display:flex;align-items:center;gap:var(--s2);padding:0 14px;border-right:1px solid var(--line);overflow:hidden;transition:width .18s var(--ease)}
 .sess-stat{font-size:10.5px;color:var(--tx-4);background:none;border:1px solid var(--line);border-radius:999px;padding:2px 8px;margin-left:8px;cursor:pointer}
 .sess-stat:hover{color:var(--tx-2);border-color:var(--line-2)}
-.sess-pop{position:absolute;right:40px;bottom:96px;width:260px;background:var(--bg-2);border:1px solid var(--line);border-radius:var(--r-md);padding:12px 14px;box-shadow:var(--sh-2);z-index:40;font-size:11.5px}
+.sess-pop{position:absolute;left:40px;bottom:96px;width:260px;background:var(--bg-2);border:1px solid var(--line);border-radius:var(--r-md);padding:12px 14px;box-shadow:var(--sh-2);z-index:40;font-size:11.5px}
 .sess-pop[hidden]{display:none}
 .sp-h{font-size:11px;color:var(--tx-3);margin-bottom:8px;display:flex;align-items:center;gap:6px}
 .sp-h:before{content:"◷";font-size:12px;color:var(--tx-4)}
 .sp-row{display:flex;justify-content:space-between;padding:4px 0;color:var(--tx-3)}
 .sp-row b{color:var(--tx-2);font-weight:500;font-variant-numeric:tabular-nums}
+.sess-pop{max-height:70vh;overflow:auto}
+.sp-sec{margin:10px 0 4px;padding-top:8px;border-top:1px solid var(--line-soft);font-size:10.5px;color:var(--tx-3);display:flex;align-items:center}
+.sp-total{font-size:16px;color:var(--tx);font-variant-numeric:tabular-nums;margin:2px 0 6px}
+.ctx-bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--line);margin:6px 0 4px}
+.ctx-bar i{display:block;height:100%}
+.ctx-bar i:nth-child(1){background:#8a8a97}.ctx-bar i:nth-child(2){background:#a78bfa}.ctx-bar i:nth-child(3){background:#4f8cff}
 .stage-bar{display:flex;gap:3px;margin-top:6px;height:7px}
 .stage-bar i{flex:1;border-radius:3px;background:var(--line);transition:background .2s}
 .stage-bar i.on{background:var(--pri)}
@@ -894,6 +900,18 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
             <div class="sp-row"><span>首 token 平均 (TTFT)</span><b id="sp_ttft">—</b></div>
             <div class="sp-row"><span>输出速度 (TPS)</span><b id="sp_tps">—</b></div>
             <div class="sp-row"><span>轮次 / 工具步数</span><b id="sp_round">0 / 0</b></div>
+            <div class="sp-sec">Token 用量</div>
+            <div class="sp-total"><span id="tk_total">0</span> tok</div>
+            <div class="sp-row"><span>缓存命中</span><b id="tk_hit">—</b></div>
+            <div class="sp-row"><span>未缓存输入</span><b id="tk_uncached">0 tok</b></div>
+            <div class="sp-row"><span>缓存读取</span><b id="tk_cached">0 tok</b></div>
+            <div class="sp-row"><span>输出</span><b id="tk_out">0 tok</b></div>
+            <div class="sp-sec">上下文已用 <span id="ctx_pct" style="margin-left:auto">0%</span></div>
+            <div class="sp-row" style="padding-top:0"><span>已用 / 上限</span><b><span id="ctx_used">0</span> / <span id="ctx_total">0</span></b></div>
+            <div class="ctx-bar"><i id="cb_sys"></i><i id="cb_tool"></i><i id="cb_msg"></i></div>
+            <div class="sp-row"><span>■ 系统提示词</span><b id="cb_sysv">~0</b></div>
+            <div class="sp-row"><span>■ 工具定义</span><b id="cb_toolv">~0</b></div>
+            <div class="sp-row"><span>■ 对话消息</span><b id="cb_msgv">~0</b></div>
           </div>
         </div>
       </div>
@@ -3424,6 +3442,7 @@ function renderDeploy(){
 /* ---------- 聊天发送 ---------- */
 function pushChat(){ renderChat(); }
 const SSTAT = {model_ms:0, tool_ms:0, ttft_sum:0, ttft_n:0, tokens:0, rounds:0, steps:0};
+const TSTAT = {prompt:0, out:0, cached:0, last_prompt:0};
 function fmtDur(ms){ const s=Math.round(ms/1000); const m=Math.floor(s/60); return m? `${m} 分 ${s%60} 秒` : `${s} 秒`; }
 function updateSessStat(){
   const b=document.querySelector('#sessStatBtn');
@@ -3435,6 +3454,32 @@ function updateSessStat(){
   set('#sp_ttft', SSTAT.ttft_n? (SSTAT.ttft_sum/SSTAT.ttft_n).toFixed(1)+' 秒' : '—');
   set('#sp_tps', tps>0? tps.toFixed(1)+' tok/s' : '—');
   set('#sp_round', `${SSTAT.rounds} / ${SSTAT.steps}`);
+  const fmtN=n=>Number(n||0).toLocaleString('en-US');
+  const hit = TSTAT.prompt>0? (TSTAT.cached/TSTAT.prompt*100):0;
+  set('#tk_total', fmtN(TSTAT.prompt+TSTAT.out));
+  set('#tk_hit', TSTAT.prompt? hit.toFixed(1)+'%':'—');
+  set('#tk_uncached', fmtN(Math.max(0,TSTAT.prompt-TSTAT.cached))+' tok');
+  set('#tk_cached', fmtN(TSTAT.cached)+' tok');
+  set('#tk_out', fmtN(TSTAT.out)+' tok');
+  const inst=curInst()||{};
+  const ctxTotal=inst.ctx||0;
+  const used=TSTAT.last_prompt||0;
+  const sysTok=3000;
+  const toolTok=ADVPERM?12300:0;
+  const msgTok=Math.round(CHAT.reduce((a,m)=>a+String(m.content||'').length,0)/1.7);
+  let est=sysTok+toolTok+msgTok;
+  let usedShown=used||est;
+  const scale=used>0&&est>0? used/est : 1;
+  const sysS=Math.round(sysTok*scale), toolS=Math.round(toolTok*scale), msgS=Math.round(msgTok*scale);
+  const pct=ctxTotal? Math.min(100, usedShown/ctxTotal*100):0;
+  set('#ctx_pct', pct.toFixed(0)+'%');
+  const shortN=n=> n>=1e6? (n/1e6).toFixed(1)+'M' : n>=1e3? Math.round(n/1e3)+'K' : String(n);
+  set('#ctx_used', usedShown? '~'+shortN(usedShown):'0');
+  set('#ctx_total', ctxTotal? '~'+shortN(ctxTotal):'—');
+  set('#cb_sysv', '~'+fmtN(sysS)); set('#cb_toolv', '~'+fmtN(toolS)); set('#cb_msgv', '~'+fmtN(msgS));
+  const denom=Math.max(1, sysS+toolS+msgS);
+  const w=(id,n)=>{ const e=document.querySelector(id); if(e) e.style.width=(n/denom*100).toFixed(1)+'%'; };
+  w('#cb_sys',sysS); w('#cb_tool',toolS); w('#cb_msg',msgS);
 }
 
 async function send(){
@@ -3507,6 +3552,9 @@ async function send(){
   const promptTotal = freshN!=null ? cacheN + freshN : (usage?.prompt_tokens ?? null);
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
   CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps:timings?.prompt_per_second??null}}); renderChat();
+  const pTok = usage?.prompt_tokens ?? ((timings?.prompt_n??0)+(timings?.cache_n??0));
+  const cTok = usage?.prompt_tokens_details?.cached_tokens ?? timings?.cache_n ?? 0;
+  TSTAT.prompt += pTok; TSTAT.out += tokens; TSTAT.cached += cTok; TSTAT.last_prompt = pTok;
   SSTAT.model_ms += (decS>0?decS:genS)*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
   updateSessStat();
   persistSession();
