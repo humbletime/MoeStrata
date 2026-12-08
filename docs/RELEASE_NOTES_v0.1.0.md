@@ -30,6 +30,13 @@
 
 **MoeStrata Personal Use License v1.0**：仅限个人学习、研究与个体非商业使用，禁止商用；分发/修改必须保留项目名 **MoeStrata**、作者 **humbletime** 与项目链接。商业授权请联系作者。
 
+## 法律与免责
+
+- 仅限个人学习、研究与个体非商业使用；商用需书面授权。
+- 必须保留项目名 **MoeStrata**、作者 **humbletime** 与项目链接。
+- 不附带任何第三方模型/引擎/商标授权；AI 输出需自行审核；与各厂商无隶属或背书关系。
+- 完整条款见 `LICENSE`、`NOTICE`、`DISCLAIMER.md`。
+
 ## 已知问题
 
 - Windows 安装包未签名，SmartScreen 会提示；`MoeStrata.exe` 自身 PE 图标仍为 Electron 默认，安装器与快捷方式已用 MoeStrata 图标。

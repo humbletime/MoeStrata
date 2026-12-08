@@ -44,12 +44,28 @@
 
 <table>
 <tr>
-<td><img src="docs/screenshots/deploy.png" alt="部署"></td>
-<td><img src="docs/screenshots/engines.png" alt="推理引擎"></td>
+<td><img src="docs/screenshots/models.png" alt="本地模型"></td>
+<td><img src="docs/screenshots/tune.png" alt="深度调优"></td>
 </tr>
 <tr>
+<td align="center">本地模型实例与一键优化</td>
+<td align="center">深度调优：候选、AI 辅助、记忆表</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/downloads.png" alt="下载队列"></td>
+<td><img src="docs/screenshots/deploy.png" alt="部署"></td>
+</tr>
+<tr>
+<td align="center">下载队列与断点续传</td>
 <td align="center">部署与最近下载</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/engines.png" alt="推理引擎"></td>
+<td><img src="docs/screenshots/chat.png" alt="对话"></td>
+</tr>
+<tr>
 <td align="center">引擎安装 / 更新 / 进度</td>
+<td align="center">本地对话与统计</td>
 </tr>
 </table>
 
@@ -118,6 +134,12 @@ scripts/   构建、打包、一键安装
 
 商业授权请联系 [humbletime](https://github.com/humbletime)。中文摘要见 [docs/LEGAL.md](docs/LEGAL.md)，以 [LICENSE](LICENSE) 英文全文为准。
 
+## 免责声明
+
+软件按“AS IS”提供；不附带任何第三方模型/引擎/商标的授权，模型许可与合规责任在使用者；与 Qwen、Meta、Hugging Face、ModelScope、Ollama、llama.cpp、NVIDIA 等无隶属或背书关系；AI 输出需自行审核；禁止违法、军事、监控、深度伪造等用途。
+
+完整条款见 [DISCLAIMER.md](DISCLAIMER.md)（参考 Apache-2.0/MIT/Hugging Face/Ollama/LM Studio 等通行写法整理，不构成法律意见）。
+
 ## License
 
-Personal Use Only，见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与 [docs/LEGAL.md](docs/LEGAL.md)。
+Personal Use Only，见 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[DISCLAIMER.md](DISCLAIMER.md) 与 [docs/LEGAL.md](docs/LEGAL.md)。
