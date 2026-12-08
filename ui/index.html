@@ -1753,7 +1753,7 @@ function openInstPanel(id){
       ${field('线程','threads',m.threads||0,'number','min="0"')}
       ${field('留内存 G','ram_keep_gib',m.ram_keep_gib||0,'number','min="0"')}
       ${field('常驻专家 G','resident_gib',m.resident_gib||0,'number','min="0"')}
-      ${sel('视觉','vision',m.vision||'off',['off','dynamic','cpu','gpu0','gpu1'])}
+      ${visionFields('pf_',m.vision||'off')}
       <label class="pf"><span>思考</span><select id="pf_thinking">
         <option value="on" ${m.thinking?'selected':''}>开</option>
         <option value="off" ${!m.thinking?'selected':''}>关</option></select></label>
@@ -1783,7 +1783,7 @@ function openInstPanel(id){
       max_tokens: parseSize(g('max_tokens'), 0) || undefined,
       kv:g('kv'), gpu:g('gpu'), ncmoe:+g('ncmoe'), batch:+g('batch')||undefined,
       ubatch:+g('ubatch')||undefined, threads:+g('threads'), ram_keep_gib:+g('ram_keep_gib'),
-      resident_gib:+g('resident_gib'), vision:g('vision'), thinking:g('thinking')==='on',
+      resident_gib:+g('resident_gib'), vision:(document.querySelector('#pf_vision_on')?.checked? (document.querySelector('#pf_vision_dev')?.value||'dynamic'):'off'), thinking:g('thinking')==='on',
     };
   };
   const save=async(restart)=>{
@@ -1800,6 +1800,7 @@ function openInstPanel(id){
     }
     await loadAll(); openInstPanel(id);
   };
+  bindVision('pf_');
   body.querySelector('[data-p-save]').onclick=()=>save(false);
   body.querySelector('[data-p-saverestart]').onclick=()=>save(true);
   body.querySelector('[data-p-start]').onclick=()=>act(id,'start');
@@ -1892,6 +1893,21 @@ function md(t){
 /* ---------- 实例详情 / AI 调参顾问 ---------- */
 const ADV = {open:false, target:"", msgs:[], busy:false, cloud:""};
 
+function visionFields(prefix,val){
+  const on = val && val!=='off';
+  const dev = on ? val : 'dynamic';
+  return `<label class="pf"><span>视觉</span><label class="ck" style="height:34px;display:flex;align-items:center;gap:7px"><input type="checkbox" id="${prefix}vision_on" ${on?'checked':''}><span>${on?'开启':'关闭'}</span></label></label>
+  <label class="pf" id="${prefix}vision_dev_wrap" style="display:${on?'':'none'}"><span>视觉运行位置</span><select id="${prefix}vision_dev">
+    <option value="dynamic" ${dev==='dynamic'?'selected':''}>自动（引擎决定）</option>
+    <option value="cpu" ${dev==='cpu'?'selected':''}>CPU</option>
+    <option value="gpu0" ${dev==='gpu0'?'selected':''}>GPU0</option>
+    <option value="gpu1" ${dev==='gpu1'?'selected':''}>GPU1</option></select></label>`;
+}
+function bindVision(prefix){
+  const on=document.querySelector('#'+prefix+'vision_on'), wrap=document.querySelector('#'+prefix+'vision_dev_wrap');
+  if(!on||!wrap) return;
+  on.onchange=()=>{ wrap.style.display=on.checked?'':'none'; const t=on.parentElement.querySelector('span'); if(t) t.textContent=on.checked?'开启':'关闭'; };
+}
 async function openInstance(id){
   ADV.target=id; ADV.msgs=[];
   openSheet(`<h3>实例参数 · ${esc(id)}</h3>
@@ -1939,7 +1955,7 @@ async function openInstance(id){
       ${f('线程','threads',m0.threads||0,'number','min="0"')}
       ${f('留内存 G','ram_keep_gib',m0.ram_keep_gib||0,'number','min="0"')}
       ${f('常驻专家 G','resident_gib',m0.resident_gib||0,'number','min="0"')}
-      ${sel('视觉','vision',m0.vision||'off',['off','dynamic','cpu','gpu0','gpu1'])}
+      ${visionFields('ip_',m0.vision||'off')}
       ${sel('思考','thinking',m0.thinking?'on':'off',['on','off'])}
       <label class="pf"><span>记忆表（Engram/PLE）</span><select id="ip_memory_table">
         <option value="auto" ${(m0.memory_table||'auto')==='auto'?'selected':''}>自动（有就用）</option>
@@ -1959,7 +1975,7 @@ async function openInstance(id){
       kv:gg('kv'), gpu:gg('gpu'), ncmoe:+gg('ncmoe'), batch:+gg('batch')||undefined,
       ubatch:+gg('ubatch')||undefined, threads:+gg('threads')||undefined,
       ram_keep_gib:+gg('ram_keep_gib')||0, resident_gib:+gg('resident_gib')||0,
-      vision:gg('vision'), thinking:gg('thinking')==='on', memory_table:gg('memory_table')||'auto'});
+      vision:(document.querySelector('#ip_vision_on')?.checked? (document.querySelector('#ip_vision_dev')?.value||'dynamic'):'off'), thinking:gg('thinking')==='on', memory_table:gg('memory_table')||'auto'});
     const doSave=async(restart)=>{
       const body={...collect()};
       const r=await j('/api/instances/'+encodeURIComponent(id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -1970,6 +1986,7 @@ async function openInstance(id){
         setTimeout(async()=>{ try{ await j('/api/instances/'+encodeURIComponent(id)+'/start',{method:'POST'}); toast('已重启','ok'); }catch(e){ toast('拉起失败','err'); } loadAll(); }, 800);
       } else loadAll();
     };
+    bindVision('ip_');
     box.querySelector('#ip_save').onclick=()=>doSave(false);
     box.querySelector('#ip_save_restart').onclick=()=>doSave(true);
     box.querySelector('#ip_auto').onclick=async()=>{
