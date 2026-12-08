@@ -61,7 +61,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
   border-bottom:1px solid var(--line);backdrop-filter:blur(20px) saturate(140%);
   -webkit-app-region:drag;app-region:drag;user-select:none;position:relative;z-index:60}
 .tb-brand{width:var(--rail-w);flex:none;display:flex;align-items:center;gap:var(--s2);padding:0 14px;border-right:1px solid var(--line);overflow:hidden;transition:width .18s var(--ease)}
-.sess-stat{font-size:10.5px;color:var(--tx-4);background:none;border:1px solid var(--line);border-radius:999px;padding:2px 8px;margin-left:8px;cursor:pointer}
+.sess-stat{font-size:10.5px;color:var(--tx-4);background:none;border:1px solid var(--line);border-radius:999px;padding:2px 8px;margin-right:10px;cursor:pointer;white-space:nowrap}
 .sess-stat:hover{color:var(--tx-2);border-color:var(--line-2)}
 .sess-pop{position:absolute;left:40px;bottom:96px;width:260px;background:var(--bg-2);border:1px solid var(--line);border-radius:var(--r-md);padding:12px 14px;box-shadow:var(--sh-2);z-index:40;font-size:11.5px}
 .sess-pop[hidden]{display:none}
@@ -881,8 +881,8 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
           <div class="box">
             <textarea id="input" rows="1" placeholder="写一句想说的话…" aria-label="输入消息"></textarea>
             <div class="box-row">
-              <span class="hint">Enter 发送 · Shift + Enter 换行</span>
               <button class="sess-stat" id="sessStatBtn" title="会话统计">0 轮 · —</button>
+              <span class="hint">Enter 发送 · Shift + Enter 换行</span>
               <div class="box-actions">
                 <button class="btn xs" id="advPerm" title="高级权限：模型可只读访问 /data 与家目录，并查询 MoeStrata 状态">高级</button>
                 <button class="inst-chip" id="instChip" title="选择实例">
