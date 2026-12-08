@@ -1866,7 +1866,18 @@ function renderChat(){
         ${st.hit!=null?`<span title="前缀缓存命中">缓存 ${st.hit.toFixed(0)}%</span>`:''}
         ${st.ctxpct!=null?`<span title="上下文占该实例窗口的比例">上下文 ${st.ctxpct.toFixed(1)}%</span>`:''}
       </div>` : '';
-      box.insertAdjacentHTML('beforeend',`<div class="msg a"><div class="ai">${md(msg.content)}</div>${foot}</div>`);
+      const tools=(msg.tools||[]).map(t=>{
+        const f=t.file||''; const ext=(f.split('.').pop()||'').toLowerCase();
+        const img=['png','jpg','jpeg','webp','gif'].includes(ext);
+        const vid=['mp4','webm','mov'].includes(ext);
+        return `<div class="mut" style="font-size:11px;margin:2px 0">🔧 ${esc(t.summary||t.name||'工具调用')}</div>`+
+          (f?`<div class="file-card">${img?`<img src="/api/file?path=${encodeURIComponent(f)}">`:vid?`<video src="/api/file?path=${encodeURIComponent(f)}" controls></video>`:''}
+            <span class="fp">${esc(f)}</span>
+            <button class="btn xs" onclick="j('/api/open?path='+encodeURIComponent('${esc(f)}'))">打开</button>
+            <button class="btn xs" onclick="window.open(API+'/api/file?path='+encodeURIComponent('${esc(f)}'),'_blank')">预览</button></div>`:'');
+      }).join('');
+      const reason=msg.reasoning?`<details class="reason"><summary>推理过程</summary><pre>${esc(msg.reasoning)}</pre></details>`:'';
+      box.insertAdjacentHTML('beforeend',`<div class="msg a"><div class="ai">${reason}${tools}${md(msg.content)}</div>${foot}</div>`);
     }
   });
   $('#view').scrollTop=$('#view').scrollHeight;
@@ -3507,6 +3518,7 @@ async function send(){
   const live=holder.querySelector('#live');
   busy=true; $('#send').disabled=true; let acc='';
   const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0, ttftOverride=null, reasoningText='';
+  const toolEvents=[];
   try{
     const r=await fetch(API+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({instance:CUR,messages:chat0,stream:true,advanced:ADVPERM,
@@ -3525,6 +3537,7 @@ async function send(){
         if(jj.moestrata_tool){
           SSTAT.tool_ms += performance.now()-lastMark; SSTAT.steps++; lastMark=performance.now();
           const t=jj.moestrata_tool;
+          toolEvents.push({name:t.name||'', summary:t.summary||'', file:t.file||''});
           const d=document.createElement('div'); d.className='mut';
           d.style.fontSize='11px'; d.style.margin='2px 0';
           d.textContent='🔧 '+(t.summary||t.name||'工具调用');
@@ -3598,7 +3611,8 @@ async function send(){
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
   const ppsRaw = timings?.prompt_per_second;
   const pps = (ppsRaw>10 && ppsRaw<5000) ? ppsRaw : null;
-  chat0.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps}}); if(SESS.active===sid0) renderChat();
+  chat0.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps},
+    tools:toolEvents.slice(), reasoning:reasoningText}); if(SESS.active===sid0) renderChat();
   const pTok = usage?.prompt_tokens ?? ((timings?.prompt_n??0)+(timings?.cache_n??0));
   const cTok = usage?.prompt_tokens_details?.cached_tokens ?? timings?.cache_n ?? 0;
   TSTAT.prompt += pTok; TSTAT.out += tokens; TSTAT.cached += cTok; TSTAT.last_prompt = pTok;
