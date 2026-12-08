@@ -895,14 +895,30 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
 const API = location.origin;
 
 /* ---------- 核心助手（放在最前，别在后续替换里被误删） ---------- */
+const SHEET_LAYERS = [];
 function openSheet(html, width){
+  const body = `<button class="sheet-x" type="button" aria-label="关闭" onclick="closeSheet()">${icon('i-close')}</button>` + html;
+  // 已有弹层时叠一层，关闭后回到上一层的状态（不会把前一个窗口顶掉）
+  if($('#modal').classList.contains('open')){
+    const layer = document.createElement('div');
+    layer.className = 'modal open sheet-layer';
+    layer.innerHTML = `<div class="sheet" style="width:min(${width||880}px,100%)">${body}</div>`;
+    layer.addEventListener('click', e=>{ if(e.target===layer) closeSheet(); });
+    document.body.appendChild(layer);
+    SHEET_LAYERS.push(layer);
+    layer.querySelector('.sheet').scrollTop = 0;
+    return;
+  }
   const sheet = $('#sheet');
   sheet.style.width = width ? `min(${width}px,100%)` : '';
-  sheet.innerHTML = `<button class="sheet-x" type="button" aria-label="关闭" onclick="closeSheet()">${icon('i-close')}</button>` + html;
+  sheet.innerHTML = body;
   $('#modal').classList.add('open');
   sheet.scrollTop = 0;
 }
-function closeSheet(){ $('#modal').classList.remove('open'); }
+function closeSheet(){
+  if(SHEET_LAYERS.length){ SHEET_LAYERS.pop().remove(); return; }
+  $('#modal').classList.remove('open');
+}
 const MK = {find:"", q:"", source:"all", railOpen:true, kind:"all", vendor:"", author:"", authorDraft:"", sort:"hot", page:1,
             items:[], feed:[], busy:false, problem:"", mem:[], memDir:""};
 const MK_KINDS = [["all","全部"],["main_image","主模型·图像"],["main_video","主模型·视频"],
