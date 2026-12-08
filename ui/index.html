@@ -1830,10 +1830,10 @@ function renderChat(){
       const st = msg.stats;
       const foot = st? `<div class="msg-stats">
         <span title="首字延迟">首字 ${st.ttft.toFixed(2)} s</span>
-        <span title="生成速度">${st.tps.toFixed(1)} tok/s</span>
-        ${st.pps?`<span title="预填速度">预填 ${st.pps.toFixed(0)} tok/s</span>`:''}
+        <span title="预填充（输入）速度">预填 ${st.pps?st.pps.toFixed(0):'—'} tok/s</span>
+        <span title="解码（输出）速度">解码 ${st.tps?st.tps.toFixed(1):'—'} tok/s</span>
+        <span title="输出 token 总数">输出 ${st.tokens} tok</span>
         ${st.prompt!=null?`<span title="输入 token">入 ${st.prompt} tok</span>`:''}
-        <span title="输出 token">出 ${st.tokens} tok</span>
         ${st.hit!=null?`<span title="前缀缓存命中">缓存 ${st.hit.toFixed(0)}%</span>`:''}
         ${st.ctxpct!=null?`<span title="上下文占该实例窗口的比例">上下文 ${st.ctxpct.toFixed(1)}%</span>`:''}
       </div>` : '';
@@ -3476,8 +3476,7 @@ async function send(){
         if(d.content){ acc+=d.content; live.textContent=acc; live.classList.add('streaming');
           if(!live.querySelector('.live-stats')){ const f=document.createElement('div'); f.className='msg-stats live-stats'; live.appendChild(f); }
           const estTok=Math.max(1, Math.round(acc.length/1.7));
-          const tps0 = estTok/Math.max(0.05,(performance.now()-(firstAt||t0))/1000);
-          live.querySelector('.live-stats').innerHTML=`<span>≈ ${tps0.toFixed(1)} tok/s · ${estTok} tok</span>`;
+          live.querySelector('.live-stats').innerHTML=`<span>生成中 · ≈ ${estTok} tok</span>`;
           lastMark=performance.now();
           $('#view').scrollTop=$('#view').scrollHeight; }
       }
@@ -3489,8 +3488,17 @@ async function send(){
   const tokens = usage?.completion_tokens ?? timings?.predicted_n ?? Math.max(1, Math.round(acc.length/1.7));
   const ttft = ((firstAt??endAt)-t0)/1000;
   const genS = Math.max(0.05,(endAt-(firstAt??endAt))/1000);
-  let tps = tokens/genS;
-  if(timings?.predicted_per_second>0){ tps = timings.predicted_per_second; }
+  let tps = 0;
+  let decS = genS;
+  if(timings?.predicted_ms>0 && timings?.predicted_n>0){
+    decS = timings.predicted_ms/1000;
+    tps = timings.predicted_n/decS;
+  } else if(timings?.predicted_per_second>0){
+    tps = timings.predicted_per_second;
+    decS = tokens/Math.max(tps,0.1);
+  } else {
+    tps = tokens/genS;
+  }
   if(!(tps>0.5)) tps = tokens/genS;
   const inst = curInst();
   const total = usage?.total_tokens ?? (tokens + (timings?.prompt_n??0));
@@ -3499,7 +3507,7 @@ async function send(){
   const promptTotal = freshN!=null ? cacheN + freshN : (usage?.prompt_tokens ?? null);
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
   CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps:timings?.prompt_per_second??null}}); renderChat();
-  SSTAT.model_ms += genS*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
+  SSTAT.model_ms += (decS>0?decS:genS)*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
   updateSessStat();
   persistSession();
 }
