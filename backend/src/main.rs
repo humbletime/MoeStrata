@@ -3622,6 +3622,7 @@ struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: St
                  #[serde(default)] adv_perm: String,
                  #[serde(default)] adv_web: bool,
                  #[serde(default)] adv_reason: bool,
+                 #[serde(default)] reasoning: bool,
                  #[serde(default)] max_tokens: Option<u64> }
 
 async fn served_model(url: &str) -> Option<String> {
@@ -3887,6 +3888,11 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
         "stream_options": {"include_usage": true},
         "timings_per_token": true,
     });
+    let mut body = body;
+    if req.reasoning || req.adv_reason {
+        body["chat_template_kwargs"] = json!({"enable_thinking": true});
+        body["reasoning_effort"] = json!("high");
+    }
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
     let resp = match cli.post(&url).json(&body).send().await {
         Ok(r) => r,
