@@ -3781,6 +3781,8 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
     let body = json!({
         "model": served, "messages": req.messages, "stream": true,
         "max_tokens": req.max_tokens.unwrap_or(4096),
+        "stream_options": {"include_usage": true},
+        "timings_per_token": true,
     });
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
     let resp = match cli.post(&url).json(&body).send().await {
