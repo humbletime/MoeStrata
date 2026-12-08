@@ -126,7 +126,8 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
 .inst.on .inst-name{color:#fff}
 .rail-empty{padding:10px 10px 14px;font-size:var(--fs-12);color:var(--tx-3)}
 .rail-foot{flex:none;margin-top:auto;border-top:1px solid var(--line-soft);padding:10px 12px;
-  display:flex;align-items:center;gap:var(--s2)}
+  display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+.rail-credit{flex:0 0 100%;order:-1;padding:0 0 4px}
 .gw{min-width:0;flex:1}
 .gw-k{font-size:var(--fs-10);color:var(--tx-4);letter-spacing:.02em;white-space:nowrap}
 .gw-v{font-family:var(--mono);font-size:var(--fs-11);color:var(--tx-3);white-space:nowrap;overflow:hidden;
@@ -149,6 +150,7 @@ body.rail-mini .nav-item{justify-content:center;padding:0}
 body.rail-mini .rail-sec{justify-content:center;padding:14px 0 6px}
 body.rail-mini .inst{justify-content:center;padding:9px 0}
 body.rail-mini .rail-foot{justify-content:center;padding:10px 0}
+body.rail-mini .rail-credit{display:none}
 
 /* ───────────────────────────── 主区 ───────────────────────────── */
 .main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;background:var(--bg)}

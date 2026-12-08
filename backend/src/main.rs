@@ -1795,17 +1795,32 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
         p
     };
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(900)).build().unwrap();
-    let mut req = cli.post(&url).json(&payload);
-    if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => { ai_emit(&tx, json!({"type":"error","msg":format!("模型连接失败：{e}")})).await; return; }
-    };
-    if !resp.status().is_success() {
-        let code = resp.status(); let text = resp.text().await.unwrap_or_default();
+    let mut payload = payload;
+    let mut compat_retry = false;
+    let resp = loop {
+        let mut req = cli.post(&url).json(&payload);
+        if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
+        let r = match req.send().await {
+            Ok(r) => r,
+            Err(e) => { ai_emit(&tx, json!({"type":"error","msg":format!("模型连接失败：{e}")})).await; return; }
+        };
+        if r.status().is_success() { break r; }
+        let code = r.status(); let text = r.text().await.unwrap_or_default();
+        // 本地小模型/旧模板可能不认 reasoning_effort 或 chat_template_kwargs：去掉后重试一次
+        let compat = text.contains("reasoning effort") || text.contains("reasoning_effort")
+            || text.to_lowercase().contains("jinja") || text.contains("template");
+        if !compat_retry && compat {
+            compat_retry = true;
+            if let Some(o) = payload.as_object_mut() {
+                o.remove("reasoning_effort");
+                o.remove("chat_template_kwargs");
+            }
+            ai_emit(&tx, json!({"type":"step","msg":"本地模型模板不支持 reasoning_effort，改用兼容模式重试…"})).await;
+            continue;
+        }
         ai_emit(&tx, json!({"type":"error","msg":format!("模型返回 {code}：{}", text.chars().take(300).collect::<String>())})).await;
         return;
-    }
+    };
     ai_emit(&tx, json!({"type":"step","msg":"模型开始分析（思考过程略过，只显示输出）…"})).await;
 
     let mut full = String::new();
