@@ -1873,8 +1873,13 @@ async fn resolve_ai_model(app: &Arc<App>, target: &str, cloud: &str) -> Result<(
         return Ok((format!("{}/chat/completions", c.base_url.trim_end_matches('/')), c.model, c.api_key));
     }
     let list = app.instances.lock().await.clone();
-    let Some(inst) = list.into_iter().find(|x| x.id == target) else { return Err("没有这个本地实例".into()) };
-    if inst.url.is_empty() { return Err("本地实例没有地址".into()); }
+    let Some(mut inst) = list.into_iter().find(|x| x.id == target) else { return Err("没有这个本地实例".into()) };
+    if inst.url.is_empty() {
+        let r = api_start(State(app.clone()), AxPath(inst.id.clone())).await;
+        let url = r.0["url"].as_str().unwrap_or("").to_string();
+        if url.is_empty() { return Err(r.0["say"].as_str().unwrap_or("实例没有地址，且自动拉起失败").to_string()); }
+        inst.url = url;
+    }
     let m = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
     Ok((format!("{}/v1/chat/completions", inst.url.trim_end_matches('/')), m, String::new()))
 }
@@ -2211,7 +2216,12 @@ async fn api_deep_tune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, 
         if let Some(p) = list.iter().position(|x| x.id == id) { list[p].gpu = inst0.gpu.clone(); }
         let _ = save_instances(&list);
     }
-    if inst0.url.is_empty() { return Json(json!({"ok":false,"say":"实例没有地址，先拉起一次"})); }
+    if inst0.url.is_empty() {
+        let r = api_start(State(app.clone()), AxPath(id.clone())).await;
+        let url = r.0["url"].as_str().unwrap_or("").to_string();
+        if url.is_empty() { return Json(json!({"ok":false,"say": r.0["say"].as_str().unwrap_or("实例没有地址，自动拉起失败")})); }
+        inst0.url = url;
+    }
     {
         let mut m = app.tune.lock().await;
         let cur = m.get(&id).cloned().unwrap_or(json!({}));
