@@ -367,6 +367,18 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
             }
             None => (0, false),
         };
+        // HEAD 不给长度时用 Range GET 拿总大小（魔搭 CDN 常见）
+        if total == 0 {
+            if let Ok(r) = cli.get(&real).header("Range", "bytes=0-0")
+                .header("User-Agent", "MoeStrata/0.2").send().await {
+                if r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    if let Some(t) = r.headers().get("content-range").and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.rsplit('/').next().and_then(|x| x.parse::<u64>().ok())) {
+                        total = t; ranges = true;
+                    }
+                }
+            }
+        }
         if total == 0 && meta_total > 0 { total = meta_total; ranges = true; }
         if meta_total > 0 && total > 0 && total != meta_total {
             // 换到了不同大小的文件，旧分块作废
@@ -407,6 +419,12 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                 }
             }
             let _ = f.flush().await;
+            let written = counter.load(Ordering::Relaxed);
+            if total > 0 && written < total {
+                update(&jobs2, &id2, |j| { j.state="failed".into();
+                    j.say = format!("连接提前结束（{:.1}/{:.1} GiB），已保留断点", written as f64/1073741824.0, total as f64/1073741824.0); });
+                return;
+            }
             let _ = tokio::fs::rename(&part, &dst).await;
             update(&jobs2, &id2, |j| { j.done = j.total.max(j.done); if j.state != "cancelled" { j.state="done".into(); } j.say="完成".into(); j.path = dst.display().to_string(); });
             return;
