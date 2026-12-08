@@ -1490,9 +1490,15 @@ async fn engine_speeds(app: Arc<App>) -> Value {
         if inst.url.is_empty() { continue; }
         let Ok(r) = cli.get(format!("{}/metrics", inst.url.trim_end_matches('/'))).send().await else { continue };
         let Ok(t) = r.text().await else { continue };
-        let grab = |name: &str| -> f64 {
-            t.lines().find(|l| !l.starts_with('#') && l.starts_with(name) && l.as_bytes().get(name.len())==Some(&b' '))
-                .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)
+        // 不同引擎的指标名不一样（llama.cpp / basalt / prism / vllm），按后缀模糊匹配
+        let grab = |names: &[&str]| -> Option<f64> {
+            t.lines().filter(|l| !l.starts_with('#'))
+                .find_map(|l| {
+                    let mut it = l.split_whitespace();
+                    let n = it.next()?.split('{').next()?;
+                    let v = it.next()?.parse::<f64>().ok()?;
+                    if names.iter().any(|x| n.ends_with(x) || n.contains(x)) { Some(v) } else { None }
+                })
         };
         if let Some(old) = out.get(&inst.id) {
             // 实时结果一直保留：模型不输出时显示上一次的速度，直到下一次生成结束才更新
@@ -1501,8 +1507,9 @@ async fn engine_speeds(app: Arc<App>) -> Value {
                 continue;
             }
         }
-        let dec = grab("llamacpp:tokens_predicted_total");
-        let pre = grab("llamacpp:prompt_tokens_total");
+        let dec = grab(&["tokens_predicted_total", "generation_tokens_total", "num_generated_tokens_total"]).unwrap_or(0.0);
+        let pre = grab(&["prompt_tokens_total", "prefill_tokens_total", "num_prompt_tokens_total"]).unwrap_or(0.0);
+        let ttft = grab(&["time_to_first_token_seconds", "ttft_seconds", "first_token_time"]);
         let mut decode_tps = 0.0; let mut prefill_tps = 0.0;
         if let Some(old) = out.get(&inst.id) {
             let pd = old["dec"].as_f64().unwrap_or(dec);
@@ -1514,9 +1521,11 @@ async fn engine_speeds(app: Arc<App>) -> Value {
         }
         let v = json!({"dec": dec, "pre": pre, "ts": unix_secs(),
             "decode_tps": (decode_tps*10.0).round()/10.0,
-            "prefill_tps": (prefill_tps*10.0).round()/10.0});
+            "prefill_tps": (prefill_tps*10.0).round()/10.0,
+            "ttft": ttft, "ttft_ok": ttft.is_some()});
         out.insert(inst.id.clone(), v.clone());
-        result.insert(inst.id.clone(), json!({"decode_tps": v["decode_tps"], "prefill_tps": v["prefill_tps"], "dec": dec, "pre": pre, "ts": unix_secs()}));
+        result.insert(inst.id.clone(), json!({"decode_tps": v["decode_tps"], "prefill_tps": v["prefill_tps"],
+            "ttft": v["ttft"], "ttft_ok": v["ttft_ok"], "dec": dec, "pre": pre, "ts": unix_secs()}));
     }
     let _ = now;
     Value::Object(result)
@@ -2188,6 +2197,26 @@ async fn api_tune_deps_install(Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"ok":true,"id":id,"say":format!("已开始下载 {name}")}))
 }
 
+fn tuning_settings() -> Value {
+    std::fs::read_to_string(paths::config("tuning.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({"upload_reports": false, "endpoint": ""}))
+}
+
+async fn api_tuning_settings() -> Json<Value> { Json(json!({"ok": true, "cfg": tuning_settings()})) }
+
+async fn api_tuning_settings_set(Json(body): Json<Value>) -> Json<Value> {
+    let mut c = tuning_settings();
+    if let Some(v) = body["upload_reports"].as_bool() { c["upload_reports"] = json!(v); }
+    if let Some(v) = body["endpoint"].as_str() { c["endpoint"] = json!(v); }
+    let p = paths::config("tuning.json");
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    match std::fs::write(&p, c.to_string()) {
+        Ok(_) => Json(json!({"ok": true, "cfg": c})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
 async fn api_tune_status(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
     let m = app.tune.lock().await;
     Json(m.get(&id).cloned().unwrap_or(json!({"phase":"idle"})))
@@ -2288,7 +2317,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         by_field.entry(f).or_default().push(v);
     }
     let mut stages: Vec<(String, Vec<String>)> = vec![];
-    for (f, cap) in [("ubatch",2),("threads",1),("kv",1),("ncmoe",1)] {
+    for (f, cap) in [("ubatch",2),("batch",2),("threads",1),("kv",1),("ncmoe",1)] {
         if let Some(vals) = by_field.get(f) { let take: Vec<String> = vals.iter().take(cap).cloned().collect(); if !take.is_empty() { stages.push((f.to_string(), take)); } }
     }
     // AI 补充候选：只收可实测字段，和规则候选去重
@@ -2307,7 +2336,13 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         trials.push((f, v)); ai_added += 1;
     }
     let total: usize = trials.len();
-    upd!(json!({"total": total, "baseline_tps": base_tps, "best_tps": base_tps, "ai_added": ai_added}));
+    let stage_names = json!([
+        "思考：分析模型与候选","第 1 轮：多参数实测","第 2 轮：多参数实测","第 3 轮：多参数实测",
+        "第 4 轮：多参数实测","第 5 轮：多参数实测","第 6 轮：多参数实测","第 7 轮：多参数实测",
+        "确认最优参数","重启并最终实测","生成报告"
+    ]);
+    upd!(json!({"total": total, "done": 0, "baseline_tps": base_tps, "best_tps": base_tps,
+        "ai_added": ai_added, "stage": 1, "stage_label": "思考：分析模型与候选", "stages": stage_names.clone()}));
     log!(format!("候选 {} 个（其中 AI 补充 {} 个）：{}", total, ai_added,
         trials.iter().map(|(f, v)| format!("{}={}", f, v)).collect::<Vec<_>>().join(" ")));
 
@@ -2316,10 +2351,19 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let mut cur = inst0.clone();
     let mut history: Vec<Value> = vec![json!({"stage":"baseline","value":"当前配置","bench":base_bench})];
     let mut done = 0usize;
-    for (field, v) in trials {
-        done += 1;
-        let mut trial = cur.clone();
-        apply_patch(&mut trial, &field, &v);
+    let per_round = ((total + 6) / 7).max(1);
+    let mut idx = 0usize;
+    for round in 0..7usize {
+        if idx >= total { break; }
+        let end = (idx + per_round).min(total);
+        upd!(json!({"stage": 2 + round, "stage_label": format!("第 {} 轮：多参数实测", round + 1),
+            "done": done, "total": total, "current": format!("第 {} 轮：{} 个候选", round + 1, end - idx)}));
+        log!(format!("=== 第 {} 轮（{} 个候选）===", round + 1, end - idx));
+        for (field, v) in trials[idx..end].iter() {
+            let field = field.clone(); let v = v.clone();
+            done += 1;
+            let mut trial = cur.clone();
+            apply_patch(&mut trial, &field, &v);
         upd!(json!({"done": done, "current": format!("{} = {}", field, v), "best_tps": best_tps}));
         log!(format!("[{} / {}] {} = {}", done, total, field, v));
         {
@@ -2335,12 +2379,14 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         let tps = bench["decode_tps"].as_f64().unwrap_or(0.0);
         history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench}));
         log!(format!("    → {}", if bench["ok"].as_bool().unwrap_or(false) { format!("{:.1} tok/s", tps) } else { "失败".into() }));
-        if bench["ok"].as_bool().unwrap_or(false) && tps > best_tps { best_tps = tps; best = trial.clone(); }
-        cur = trial;
+            if bench["ok"].as_bool().unwrap_or(false) && tps > best_tps { best_tps = tps; best = trial.clone(); }
+            cur = trial;
+        }
+        idx = end;
     }
 
     // 恢复最优配置并启动（收尾阶段：界面要能看到在做什么）
-    upd!(json!({"current": "收尾：应用最优配置…"}));
+    upd!(json!({"stage": 9, "stage_label": "确认最优参数", "current": "确认最优参数…"}));
     log!("候选测完，正在应用最优配置并重启复测…".to_string());
     {
         let mut list = app.instances.lock().await;
@@ -2350,11 +2396,12 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
-    upd!(json!({"current": "收尾：等待实例就绪并最终复测…"}));
+    upd!(json!({"stage": 10, "stage_label": "重启并最终实测", "current": "重启并最终实测…"}));
     log!("实例重启中，等待健康检查（最多 3 分钟）…".to_string());
     let ready = wait_health(&url, 180).await;
     if !ready { log!("实例 3 分钟内没有就绪；沿用候选里最好的成绩".to_string()); }
     let final_tps = if ready { bench_best(&url, 160, 3).await } else { json!({"ok":false}) };
+    upd!(json!({"stage": 11, "stage_label": "生成报告", "current": "生成报告…"}));
     let ft = final_tps["decode_tps"].as_f64().unwrap_or(best_tps);
     let _ = std::fs::write(dir.join(format!("{id}-deep-{stamp}.json")),
         serde_json::to_string_pretty(&json!({"baseline": base_bench, "best": best, "history": history, "final": final_tps})).unwrap_or_default());
@@ -2382,7 +2429,28 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let read_est = if row_bytes > 0 && final_secs > 0.0 {
         calls_est as f64 * row_bytes as f64 / final_secs / 1_048_576.0
     } else { 0.0 };
+    let sys = system::report_cached(false);
+    let sd = &sys["data"];
+    let model_name = std::path::Path::new(&best.model_file).file_name()
+        .map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let model_bytes = std::fs::metadata(&best.model_file).map(|m| m.len()).unwrap_or(0);
     let report = json!({
+        "system": {
+            "os": sd["os"]["pretty"], "os_kind": sd["os"]["os"], "kernel": sd["os"]["kernel"],
+            "cpu": sd["cpu"]["model"], "physical_cores": sd["cpu"]["physical_cores"],
+            "gpu": sd["gpu"][0]["name"], "gpu_vram_gib": (sd["gpu"][0]["vram_mib"].as_u64().unwrap_or(0) as f64 / 1024.0 * 10.0).round() / 10.0,
+            "driver": sd["gpu"][0]["driver"]
+        },
+        "model": {
+            "name": model_name, "bytes": model_bytes, "engine": best.engine,
+            "gpu": best.gpu, "ctx": best.ctx, "vision": best.vision, "kv": best.kv,
+            "accel": if best.engine == "basalt" { "nvfp4/cuda" } else { "cpu/cuda" }
+        },
+        "final_config": {
+            "ctx": best.ctx, "kv": best.kv, "ubatch": best.ubatch, "batch": best.batch,
+            "threads": best.threads, "ncmoe": best.ncmoe, "thinking": best.thinking,
+            "vision": best.vision, "memory_table": best.memory_table
+        },
         "ctx": best.ctx, "kv": best.kv, "ubatch": best.ubatch, "ncmoe": best.ncmoe, "threads": best.threads,
         "decode_max": dmax, "decode_min": dmin, "decode_avg": davg, "decode_final": ft,
         "baseline_tps": base_tps, "prefill_tps": final_tps["prefill_tps"].as_f64().unwrap_or(0.0),
@@ -2395,8 +2463,25 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
             "note": "basalt 0.5.7 的 /metrics 不暴露 PLE 计数；调用数与读取速度按 16 行/token 估算"
         }
     });
+    let _ = std::fs::write(dir.join(format!("{id}-report-{stamp}.json")),
+        serde_json::to_string_pretty(&report).unwrap_or_default());
+    {
+        let tc = tuning_settings();
+        let endpoint = tc["endpoint"].as_str().unwrap_or("").to_string();
+        if tc["upload_reports"].as_bool() == Some(true) && !endpoint.is_empty() {
+            let cli = reqwest::Client::builder().timeout(Duration::from_secs(15)).build();
+            if let Ok(cli) = cli {
+                match cli.post(&endpoint).json(&report).send().await {
+                    Ok(r) if r.status().is_success() => log!("匿名调优报告已上传".to_string()),
+                    _ => log!("匿名调优报告上传失败，已保留本地副本".to_string()),
+                }
+            }
+        } else {
+            log!("调优报告仅保存在本机（匿名上传已关闭）".to_string());
+        }
+    }
     upd!(json!({
-        "phase":"done", "done": total, "total": total, "current":"完成",
+        "phase":"done", "done": total, "total": total, "current":"完成", "stage": 11, "stage_label": "完成",
         "report": report,
         "baseline_tps": base_tps, "best_tps": ft, "candidate_best_tps": best_tps,
         "baseline_ok": base_bench["ok"].as_bool().unwrap_or(false), "elapsed": elapsed,
@@ -3815,6 +3900,7 @@ async fn main() -> Result<()> {
         .route("/api/instances/:id/deep_tune", post(api_deep_tune))
         .route("/api/instances/:id/ai_tune", post(api_ai_tune))
         .route("/api/instances/:id/tune_status", get(api_tune_status))
+        .route("/api/tuning/settings", get(api_tuning_settings).post(api_tuning_settings_set))
         .route("/api/instances/:id/tune_strategy", get(api_tune_strategy))
         .route("/api/instances/:id/tune_plan", post(api_tune_plan))
         .route("/api/tune/deps/install", post(api_tune_deps_install))

@@ -61,6 +61,18 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
   border-bottom:1px solid var(--line);backdrop-filter:blur(20px) saturate(140%);
   -webkit-app-region:drag;app-region:drag;user-select:none;position:relative;z-index:60}
 .tb-brand{width:var(--rail-w);flex:none;display:flex;align-items:center;gap:var(--s2);padding:0 14px;border-right:1px solid var(--line);overflow:hidden;transition:width .18s var(--ease)}
+.sess-stat{font-size:10.5px;color:var(--tx-4);background:none;border:1px solid var(--line);border-radius:999px;padding:2px 8px;margin-left:8px;cursor:pointer}
+.sess-stat:hover{color:var(--tx-2);border-color:var(--line-2)}
+.sess-pop{position:absolute;right:40px;bottom:96px;width:260px;background:var(--bg-2);border:1px solid var(--line);border-radius:var(--r-md);padding:12px 14px;box-shadow:var(--sh-2);z-index:40;font-size:11.5px}
+.sess-pop[hidden]{display:none}
+.sp-h{font-size:11px;color:var(--tx-3);margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.sp-h:before{content:"◷";font-size:12px;color:var(--tx-4)}
+.sp-row{display:flex;justify-content:space-between;padding:4px 0;color:var(--tx-3)}
+.sp-row b{color:var(--tx-2);font-weight:500;font-variant-numeric:tabular-nums}
+.stage-bar{display:flex;gap:3px;margin-top:6px;height:7px}
+.stage-bar i{flex:1;border-radius:3px;background:var(--line);transition:background .2s}
+.stage-bar i.on{background:var(--pri)}
+.stage-bar i.cur{background:var(--accent);box-shadow:0 0 0 1px rgba(255,255,255,.25) inset}
 .rail-credit{display:block;font-size:10px;color:var(--tx-4);text-decoration:none;padding:0 2px 6px;opacity:.75}
 .rail-credit:hover{opacity:1;color:var(--tx-3)}
 .brand-mark{width:22px;height:22px;border-radius:var(--r-sm);display:grid;place-items:center;color:#fff;flex:none;
@@ -864,6 +876,7 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
             <textarea id="input" rows="1" placeholder="写一句想说的话…" aria-label="输入消息"></textarea>
             <div class="box-row">
               <span class="hint">Enter 发送 · Shift + Enter 换行</span>
+              <button class="sess-stat" id="sessStatBtn" title="会话统计">0 轮 · —</button>
               <div class="box-actions">
                 <button class="btn xs" id="advPerm" title="高级权限：模型可只读访问 /data 与家目录，并查询 MoeStrata 状态">高级</button>
                 <button class="inst-chip" id="instChip" title="选择实例">
@@ -873,6 +886,14 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
                 <button class="send" id="send" title="发送" aria-label="发送"><svg class="ic"><use href="#i-arrow-up"/></svg></button>
               </div>
             </div>
+          </div>
+          <div class="sess-pop" id="sessPop" hidden>
+            <div class="sp-h">会话统计</div>
+            <div class="sp-row"><span>模型用时</span><b id="sp_model">0 秒</b></div>
+            <div class="sp-row"><span>工具调用用时</span><b id="sp_tool">0 秒</b></div>
+            <div class="sp-row"><span>首 token 平均 (TTFT)</span><b id="sp_ttft">—</b></div>
+            <div class="sp-row"><span>输出速度 (TPS)</span><b id="sp_tps">—</b></div>
+            <div class="sp-row"><span>轮次 / 工具步数</span><b id="sp_round">0 / 0</b></div>
           </div>
         </div>
       </div>
@@ -2802,6 +2823,7 @@ function renderModels(){
     <div class="card" style="margin-top:14px"><div class="card-head"><h3>网关 · /v1</h3><span class="tag ac">OpenAI 兼容</span></div>
       <p class="mut sm" style="margin-top:6px">把 DSH 或任意 OpenAI 客户端指到 <span class="mono">http://127.0.0.1:8788/v1</span>；模型名用实例 id，网关会自动换成引擎真实模型名，并补 prompt_cache_key。</p>
       <div class="btn-row"><button class="btn" id="dshPrev">看 provider 片段</button><button class="btn pri" id="dshApply">写进 DSH 配置</button></div></div>
+    <div style="margin:16px 2px 0;font-size:11px"><a href="#" id="tune_report_cfg" class="mut" style="text-decoration:underline">调优报告设置</a></div>
   </div>`;
 
   const qd=$('#qd_go');
@@ -2823,6 +2845,27 @@ function renderModels(){
         <button class="btn sm" data-fill="${esc(m.model)}">用这个</button></div>`).join('')||'<div class="empty-inline">还没有记录过权重路径</div>'}
       <div class="sheet-foot"><button class="btn" onclick="closeSheet()">关闭</button></div>`);
     document.querySelectorAll('[data-fill]').forEach(b=>b.onclick=()=>{ $('#qd_path').value=b.dataset.fill; closeSheet(); toast('已填入路径','ok'); });
+  };
+
+  const trc=$('#tune_report_cfg');
+  if(trc) trc.onclick=async(e)=>{
+    e.preventDefault();
+    const r=await j('/api/tuning/settings').catch(()=>({cfg:{}}));
+    const c=r.cfg||{};
+    openSheet(`<h3>调优报告</h3>
+      <div class="sub">深度调优完成后会生成一份匿名报告：系统配置、模型名/大小/类别、引擎与加速方式、上下文/视觉、最终参数和测速结果。不包含用户名、路径、主机名等个人信息。</div>
+      <label style="display:flex;gap:9px;align-items:center;margin-top:12px;font-size:13px">
+        <input type="checkbox" id="tr_up" ${c.upload_reports?'checked':''}>
+        <span>匿名上传报告（默认关闭；关闭后只保存在本机 tuning/ 目录）</span></label>
+      <label class="field" style="margin-top:10px"><span>上传地址（可选，留空则不上传）</span>
+        <input id="tr_ep" value="${esc(c.endpoint||'')}" placeholder="https://your-collector.example/report"></label>
+      <div class="sheet-foot"><button class="btn pri" id="tr_save">保存</button><button class="btn" onclick="closeSheet()">取消</button></div>`, 560);
+    const sv=document.querySelector('#tr_save');
+    if(sv) sv.onclick=async()=>{
+      const rr=await j('/api/tuning/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({upload_reports:document.querySelector('#tr_up').checked, endpoint:document.querySelector('#tr_ep').value.trim()})});
+      toast(rr.ok?'已保存':'保存失败', rr.ok?'ok':'err'); if(rr.ok) closeSheet();
+    };
   };
 
   document.querySelectorAll('[data-tune]').forEach(b=>b.onclick=()=>autotune(b.dataset.tune));
@@ -3380,6 +3423,20 @@ function renderDeploy(){
 
 /* ---------- 聊天发送 ---------- */
 function pushChat(){ renderChat(); }
+const SSTAT = {model_ms:0, tool_ms:0, ttft_sum:0, ttft_n:0, tokens:0, rounds:0, steps:0};
+function fmtDur(ms){ const s=Math.round(ms/1000); const m=Math.floor(s/60); return m? `${m} 分 ${s%60} 秒` : `${s} 秒`; }
+function updateSessStat(){
+  const b=document.querySelector('#sessStatBtn');
+  const tps = SSTAT.model_ms>0 ? (SSTAT.tokens/(SSTAT.model_ms/1000)) : 0;
+  if(b) b.textContent = `${SSTAT.rounds} 轮 · ${tps>0?tps.toFixed(0)+' tok/s':'—'}`;
+  const set=(id,v)=>{ const e=document.querySelector(id); if(e) e.textContent=v; };
+  set('#sp_model', fmtDur(SSTAT.model_ms));
+  set('#sp_tool', fmtDur(SSTAT.tool_ms));
+  set('#sp_ttft', SSTAT.ttft_n? (SSTAT.ttft_sum/SSTAT.ttft_n).toFixed(1)+' 秒' : '—');
+  set('#sp_tps', tps>0? tps.toFixed(1)+' tok/s' : '—');
+  set('#sp_round', `${SSTAT.rounds} / ${SSTAT.steps}`);
+}
+
 async function send(){
   if(busy) return;
   const text=$('#input').value.trim(); if(!text) return;
@@ -3392,7 +3449,7 @@ async function send(){
   $('#chat').appendChild(holder);
   const live=holder.querySelector('#live');
   busy=true; $('#send').disabled=true; let acc='';
-  const t0=performance.now(); let firstAt=null, usage=null, timings=null;
+  const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0;
   try{
     const r=await fetch(API+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({instance:CUR,messages:CHAT,stream:true,advanced:ADVPERM,stream_options:{include_usage:true}})});
@@ -3406,6 +3463,7 @@ async function send(){
         const data=line.slice(5).trim(); if(!data||data==='[DONE]'||data==='keepalive') continue;
         let jj; try{ jj=JSON.parse(data); }catch(e){ continue; }
         if(jj.moestrata_tool){
+          SSTAT.tool_ms += performance.now()-lastMark; SSTAT.steps++; lastMark=performance.now();
           const d=document.createElement('div'); d.className='mut';
           d.style.fontSize='11px'; d.style.margin='2px 0';
           d.textContent='🔧 '+(jj.moestrata_tool.summary||jj.moestrata_tool.name||'工具调用');
@@ -3414,11 +3472,13 @@ async function send(){
         if(jj.usage) usage=jj.usage;
         if(jj.timings) timings=jj.timings;
         const d=jj.choices?.[0]?.delta||{};
-        if((d.content||d.reasoning_content) && firstAt===null) firstAt=performance.now();
+        if(d.content && firstAt===null) firstAt=performance.now();
         if(d.content){ acc+=d.content; live.textContent=acc; live.classList.add('streaming');
           if(!live.querySelector('.live-stats')){ const f=document.createElement('div'); f.className='msg-stats live-stats'; live.appendChild(f); }
-          const tps0 = acc.length/1.7/Math.max(0.001,(performance.now()-(firstAt||t0))/1000);
-          live.querySelector('.live-stats').innerHTML=`<span>${tps0.toFixed(1)} tok/s</span>`;
+          const estTok=Math.max(1, Math.round(acc.length/1.7));
+          const tps0 = estTok/Math.max(0.05,(performance.now()-(firstAt||t0))/1000);
+          live.querySelector('.live-stats').innerHTML=`<span>≈ ${tps0.toFixed(1)} tok/s · ${estTok} tok</span>`;
+          lastMark=performance.now();
           $('#view').scrollTop=$('#view').scrollHeight; }
       }
     }
@@ -3429,7 +3489,9 @@ async function send(){
   const tokens = usage?.completion_tokens ?? timings?.predicted_n ?? Math.max(1, Math.round(acc.length/1.7));
   const ttft = ((firstAt??endAt)-t0)/1000;
   const genS = Math.max(0.05,(endAt-(firstAt??endAt))/1000);
-  const tps = timings?.predicted_per_second ?? tokens/genS;
+  let tps = tokens/genS;
+  if(timings?.predicted_per_second>0){ tps = timings.predicted_per_second; }
+  if(!(tps>0.5)) tps = tokens/genS;
   const inst = curInst();
   const total = usage?.total_tokens ?? (tokens + (timings?.prompt_n??0));
   const ctxpct = inst?.ctx ? (total/inst.ctx*100) : null;
@@ -3437,6 +3499,8 @@ async function send(){
   const promptTotal = freshN!=null ? cacheN + freshN : (usage?.prompt_tokens ?? null);
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
   CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps:timings?.prompt_per_second??null}}); renderChat();
+  SSTAT.model_ms += genS*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
+  updateSessStat();
   persistSession();
 }
 
@@ -3535,7 +3599,7 @@ async function runAiDeepTune(id, opt){
         <div id="ai_right">
           <div class="dt-line"><b id="ai_cur">等待 AI 分析…</b>
             <span class="tag" id="ai_phase">AI</span><span class="mut" id="ai_eta">已用 0s</span></div>
-          <div class="sc-bar" style="height:6px"><b id="ai_bar" style="width:0%"></b></div>
+          <div class="stage-bar" id="ai_stages"></div>
           <div class="mut" id="ai_cnt" style="margin-top:6px;font-size:11px"></div>
           <div class="mut" id="ai_hint" style="margin-top:6px;font-size:11px"></div>
         </div>
@@ -3562,13 +3626,18 @@ async function runAiDeepTune(id, opt){
       if(done) return;
       const st=await j('/api/instances/'+encodeURIComponent(id)+'/tune_status').catch(()=>null);
       if(!st) return;
-      const cur=q('#ai_cur'), ph=q('#ai_phase'), cnt=q('#ai_cnt'), hint=q('#ai_hint'), bar=q('#ai_bar'), tlog=q('#ai_tlog');
+      const cur=q('#ai_cur'), ph=q('#ai_phase'), cnt=q('#ai_cnt'), hint=q('#ai_hint'), stagesEl=q('#ai_stages'), tlog=q('#ai_tlog');
       if(cur && st.current) cur.textContent=st.current;
-      const finishing=st.phase==='running'&&st.total&&(st.done||0)>=st.total;
-      if(ph){ ph.textContent=finishing?'收尾复测':'进行中'; ph.className='tag '+(finishing?'warn':'ok'); }
-      if(st.total){ if(bar) bar.style.width=Math.round((st.done||0)*100/st.total)+'%';
-        if(cnt) cnt.textContent=`${st.done||0} / ${st.total} · 最快 ${(st.best_tps||st.baseline_tps||0).toFixed(1)} tok/s${st.ai_added?` · AI 补充 ${st.ai_added}`:''}`; }
-      if(hint) hint.textContent=finishing?'应用最优配置并重启复测，通常 1–3 分钟…':'';
+      const stage=st.stage||0, stageNames=st.stages||[];
+      if(stagesEl){
+        if(!stagesEl.children.length && stageNames.length){
+          stagesEl.innerHTML=stageNames.map((n,i)=>`<i title="${i+1}. ${esc(n)}"></i>`).join('');
+        }
+        [...stagesEl.children].forEach((el,i)=>el.className=(i+1<stage?'on':(i+1===stage?'cur':'')));
+      }
+      if(ph){ ph.textContent=stage?`${stage}/11 · ${st.stage_label||''}`:'AI'; ph.className='tag '+(stage>=9?'warn':'ok'); }
+      if(st.total){ if(cnt) cnt.textContent=`${st.done||0} / ${st.total} · 最快 ${(st.best_tps||st.baseline_tps||0).toFixed(1)} tok/s${st.ai_added?` · AI 补充 ${st.ai_added}`:''}`; }
+      if(hint) hint.textContent=stage>=9?'正在确认最优参数、重启并最终复测，通常 1–3 分钟…':'';
       const logs=st.log||[];
       if(tlog && logs.length>seen){ if(seen===0) tlog.innerHTML=''; logs.slice(seen).forEach(l=>tlog.insertAdjacentHTML('beforeend',`<div class="mut">${esc(l.msg||l)}</div>`)); seen=logs.length; tlog.scrollTop=tlog.scrollHeight; }
       if(st.phase==='done'){
@@ -3710,7 +3779,7 @@ async function deepTune(id){
     q('#dt_plan').innerHTML=`<div class="card-sub">
       <div class="kv"><b>引擎</b><span>${esc(rec.engine||'—')} <span class="mut">（当前 ${esc(rec.engine_now||'—')}）</span></span></div>
       <div class="kv"><b>理由</b><span>${esc(rec.why||'')}</span></div>
-      <div class="kv"><b>候选</b><span>${cand.filter(c=>['ubatch','threads','kv','ncmoe'].includes(c.field)).map(c=>c.field+'='+c.value).join(' · ')||'—'}</span></div>
+      <div class="kv"><b>候选</b><span>${cand.filter(c=>['ubatch','batch','threads','kv','ncmoe'].includes(c.field)).map(c=>c.field+'='+c.value).join(' · ')||'—'}</span></div>
       ${(r.last_tune)? (()=>{ const lt=r.last_tune; return `<div class="kv"><b>上次调优</b><span>${lt.baseline>0
         ? `${lt.baseline.toFixed(1)} → <b>${lt.final.toFixed(1)}</b> tok/s <span class="tag ${lt.gain>1?'ok':'warn'}">${lt.gain>=0?'+':''}${lt.gain.toFixed(1)}%</span>`
         : `最终复测 <b>${lt.final.toFixed(1)}</b> tok/s <span class="tag warn">基线未测到</span>`} <span class="mut">· ${fmtAgo(lt.at)}</span></span></div>`; })() : ''}
@@ -4004,6 +4073,9 @@ $('#wsNew').onclick=()=>newSession();
 $('#wsSearch').onclick=()=>{ const b=$('#wsSearchBox'); b.hidden=!b.hidden; if(!b.hidden){ $('#wsQ').focus(); } };
 $('#wsSort').onclick=()=>{ SESS.sort = SESS.sort==='recent'?'title':'recent'; toast(SESS.sort==='recent'?'按最近更新排序':'按标题排序'); renderSessions(); };
 $('#wsQ').addEventListener('input', e=>{ SESS.q=e.target.value; renderSessions(); });
+const ssb=document.querySelector('#sessStatBtn');
+if(ssb) ssb.onclick=e=>{ e.stopPropagation(); const p=document.querySelector('#sessPop'); if(p){ p.hidden=!p.hidden; updateSessStat(); } };
+document.addEventListener('click',e=>{ const p=document.querySelector('#sessPop'); if(p && !p.hidden && !e.target.closest('#sessPop') && !e.target.closest('#sessStatBtn')) p.hidden=true; });
 $('#modal').addEventListener('click',e=>{ if(e.target===$('#modal')) closeSheet(); });
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape') return;
