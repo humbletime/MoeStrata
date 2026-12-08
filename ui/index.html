@@ -3500,8 +3500,9 @@ async function send(){
       body:JSON.stringify({instance:CUR,messages:CHAT,stream:true,advanced:ADVPERM,stream_options:{include_usage:true}})});
     if(!r.ok) throw new Error('HTTP '+r.status+' '+(await r.text()).slice(0,200));
     const rd=r.body.getReader(), dec=new TextDecoder(); let buf='';
-    while(true){ const {value,done}=await rd.read(); if(done) break;
-      buf+=dec.decode(value,{stream:true});
+    while(true){ const {value,done}=await rd.read();
+      if(value) buf+=dec.decode(value,{stream:true});
+      if(done) buf+='\n\n';
       const parts=buf.split('\n\n'); buf=parts.pop()||'';
       for(const p of parts){
         const line=p.trim(); if(!line.startsWith('data:')) continue;
@@ -3525,6 +3526,7 @@ async function send(){
           lastMark=performance.now();
           $('#view').scrollTop=$('#view').scrollHeight; }
       }
+      if(done) break;
     }
   }catch(e){ acc+=(acc?'\n\n':'')+'⚠ '+e.message; }
   busy=false; $('#send').disabled=false;
