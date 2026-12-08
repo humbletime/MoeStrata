@@ -1754,9 +1754,7 @@ function openInstPanel(id){
       ${field('留内存 G','ram_keep_gib',m.ram_keep_gib||0,'number','min="0"')}
       ${field('常驻专家 G','resident_gib',m.resident_gib||0,'number','min="0"')}
       ${visionFields('pf_',m.vision||'off')}
-      <label class="pf"><span>思考</span><select id="pf_thinking">
-        <option value="on" ${m.thinking?'selected':''}>开</option>
-        <option value="off" ${!m.thinking?'selected':''}>关</option></select></label>
+      <label class="pf"><span>思考</span><label class="ck" style="height:34px;display:flex;align-items:center;gap:7px"><input type="checkbox" id="pf_thinking" ${m.thinking?'checked':''}><span>开启思考（模型先推理再回答）</span></label></label>
     </div>
     <div class="panel-acts" style="margin-top:10px">
       <button class="btn pri" data-p-save>保存</button>
@@ -1783,7 +1781,7 @@ function openInstPanel(id){
       max_tokens: parseSize(g('max_tokens'), 0) || undefined,
       kv:g('kv'), gpu:g('gpu'), ncmoe:+g('ncmoe'), batch:+g('batch')||undefined,
       ubatch:+g('ubatch')||undefined, threads:+g('threads'), ram_keep_gib:+g('ram_keep_gib'),
-      resident_gib:+g('resident_gib'), vision:(document.querySelector('#pf_vision_on')?.checked? (document.querySelector('#pf_vision_dev')?.value||'dynamic'):'off'), thinking:g('thinking')==='on',
+      resident_gib:+g('resident_gib'), vision:(document.querySelector('#pf_vision_on')?.checked? (document.querySelector('#pf_vision_dev')?.value||'dynamic'):'off'), thinking:!!document.querySelector('#pf_thinking')?.checked,
     };
   };
   const save=async(restart)=>{
@@ -1956,7 +1954,7 @@ async function openInstance(id){
       ${f('留内存 G','ram_keep_gib',m0.ram_keep_gib||0,'number','min="0"')}
       ${f('常驻专家 G','resident_gib',m0.resident_gib||0,'number','min="0"')}
       ${visionFields('ip_',m0.vision||'off')}
-      ${sel('思考','thinking',m0.thinking?'on':'off',['on','off'])}
+      <label class="pf"><span>思考</span><label class="ck" style="height:34px;display:flex;align-items:center;gap:7px"><input type="checkbox" id="ip_thinking" ${m0.thinking?'checked':''}><span>开启思考（模型先推理再回答）</span></label></label>
       <label class="pf"><span>记忆表（Engram/PLE）</span><select id="ip_memory_table">
         <option value="auto" ${(m0.memory_table||'auto')==='auto'?'selected':''}>自动（有就用）</option>
         <option value="on" ${m0.memory_table==='on'?'selected':''}>必须启用（缺则阻止启动）</option>
@@ -1975,7 +1973,7 @@ async function openInstance(id){
       kv:gg('kv'), gpu:gg('gpu'), ncmoe:+gg('ncmoe'), batch:+gg('batch')||undefined,
       ubatch:+gg('ubatch')||undefined, threads:+gg('threads')||undefined,
       ram_keep_gib:+gg('ram_keep_gib')||0, resident_gib:+gg('resident_gib')||0,
-      vision:(document.querySelector('#ip_vision_on')?.checked? (document.querySelector('#ip_vision_dev')?.value||'dynamic'):'off'), thinking:gg('thinking')==='on', memory_table:gg('memory_table')||'auto'});
+      vision:(document.querySelector('#ip_vision_on')?.checked? (document.querySelector('#ip_vision_dev')?.value||'dynamic'):'off'), thinking:!!document.querySelector('#ip_thinking')?.checked, memory_table:gg('memory_table')||'auto'});
     const doSave=async(restart)=>{
       const body={...collect()};
       const r=await j('/api/instances/'+encodeURIComponent(id),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
