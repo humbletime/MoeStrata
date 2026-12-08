@@ -1,13 +1,12 @@
 MoeStrata
+Copyright (c) 2026 humbletime
+Author GitHub: https://github.com/humbletime
+Project URL: https://github.com/humbletime/MoeStrata
 
-Copyright (c) 2026 MoeStrata contributors
+本项目的名称 "MoeStrata"、作者账号 "humbletime" 与项目链接属于署名信息。
+任何复制、修改、分发或衍生作品都必须保留这些信息，不得删除或替换。
 
-"MoeStrata" 名称、图标与品牌标识归项目维护者所有。MIT 许可证授予代码的使用、
-修改与分发权利，但不授予使用项目名称、图标或暗示官方背书的权利。
+使用范围仅限个人学习、研究和个体非商业使用；禁止任何商业用途。
+商业授权请联系作者。
 
-Fork 或二次分发时请：
-- 保留本 NOTICE 与版权声明；
-- 使用不同的产品名和图标，避免与官方版本混淆；
-- 在显著位置说明你的版本与官方版本的区别。
-
-官方构建产物会附带 SHA256 校验值；请只从 Releases 页面下载。
+"MoeStrata" 的名称、图标与视觉标识归作者所有；修改版不得冒充官方版本。

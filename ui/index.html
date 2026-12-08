@@ -61,6 +61,8 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
   border-bottom:1px solid var(--line);backdrop-filter:blur(20px) saturate(140%);
   -webkit-app-region:drag;app-region:drag;user-select:none;position:relative;z-index:60}
 .tb-brand{width:var(--rail-w);flex:none;display:flex;align-items:center;gap:var(--s2);padding:0 14px;border-right:1px solid var(--line);overflow:hidden;transition:width .18s var(--ease)}
+.rail-credit{display:block;font-size:10px;color:var(--tx-4);text-decoration:none;padding:0 2px 6px;opacity:.75}
+.rail-credit:hover{opacity:1;color:var(--tx-3)}
 .brand-mark{width:22px;height:22px;border-radius:var(--r-sm);display:grid;place-items:center;color:#fff;flex:none;
   background:linear-gradient(150deg,#b3aaff 0%,#7c6cff 44%,#4f8dff 100%);
   box-shadow:0 1px 0 rgba(255,255,255,.3) inset,0 4px 14px rgba(124,108,255,.35)}
@@ -842,6 +844,7 @@ details.adv summary{cursor:pointer;color:var(--tx-3);font-size:12.5px}
       <div class="ws-search" id="wsSearchBox" hidden><input id="wsQ" placeholder="搜索标题或内容…"></div>
       <div class="ws-list" id="wsList"></div>
       <div class="rail-foot">
+        <a class="rail-credit" href="https://github.com/humbletime/MoeStrata" target="_blank" rel="noreferrer" title="MoeStrata · by humbletime · Personal Use Only">MoeStrata · by humbletime</a>
         <div class="gw">
           <div class="gw-k">OpenAI 兼容网关</div>
           <div class="gw-v">127.0.0.1:8788/v1</div>

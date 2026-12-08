@@ -7,7 +7,7 @@
     "name": "MoeStrata contributors",
     "email": "dev@moestrata.local"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "scripts": {
     "start": "electron .",

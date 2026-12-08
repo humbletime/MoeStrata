@@ -22,7 +22,7 @@
 
 <p align="center">
   <img alt="platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-7c6cff">
-  <img alt="license" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="license" src="https://img.shields.io/badge/license-Personal%20Use%20Only-7c6cff">
   <img alt="release" src="https://img.shields.io/github/v/release/humbletime/MoeStrata?color=7c6cff">
 </p>
 
@@ -103,14 +103,21 @@ tools/     basalt 包处理、PLE 合并脚本
 scripts/   构建、打包、一键安装
 ```
 
-## 关于开源与防篡改
+## 许可证与署名
 
-代码 MIT 开源，**不做加密**：Electron 的 `app.asar` 和前端 JS 都能解包，Rust 后端也只是编译产物，本地加密只能增加一点逆向成本。可控的是：
+本项目**不是 OSI 开源许可**，采用 **MoeStrata Personal Use License v1.0**：
 
-- **品牌**：名称/图标保留商标权利（见 NOTICE），fork 必须换名换标。
-- **构建可信**：官方 Release 附 SHA256；正式分发可加 Windows 代码签名 / macOS 公证。
-- **许可证**：若希望衍生网络服务回馈代码，可改用 AGPL-3.0。
+- ✅ 个人学习、研究、在自己机器上使用、为个人使用修改；
+- ✅ 非商业分享，但必须保留署名与许可证；
+- ❌ 任何商业用途（公司业务、收费服务、SaaS、咨询、捆绑、付费分发）；
+- ❌ 删除或篡改项目名 `MoeStrata`、作者 `humbletime`、项目链接或版权声明。
+
+任何副本/修改版都必须在源码、文档和应用「关于」界面保留：
+
+> **MoeStrata** · by **humbletime** · https://github.com/humbletime/MoeStrata
+
+商业授权请联系 [humbletime](https://github.com/humbletime)。中文摘要见 [docs/LEGAL.md](docs/LEGAL.md)，以 [LICENSE](LICENSE) 英文全文为准。
 
 ## License
 
-MIT，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+Personal Use Only，见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与 [docs/LEGAL.md](docs/LEGAL.md)。

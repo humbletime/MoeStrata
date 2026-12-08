@@ -26,6 +26,10 @@
 - Linux：`sudo apt install ./MoeStrata-0.1.0-linux-amd64.deb` 或直接运行 AppImage。
 - 一键脚本见 README。
 
+## 许可证
+
+**MoeStrata Personal Use License v1.0**：仅限个人学习、研究与个体非商业使用，禁止商用；分发/修改必须保留项目名 **MoeStrata**、作者 **humbletime** 与项目链接。商业授权请联系作者。
+
 ## 已知问题
 
 - Windows 安装包未签名，SmartScreen 会提示；`MoeStrata.exe` 自身 PE 图标仍为 Electron 默认，安装器与快捷方式已用 MoeStrata 图标。
