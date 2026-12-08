@@ -1848,8 +1848,8 @@ function renderChat(){
       const st = msg.stats;
       const foot = st? `<div class="msg-stats">
         <span title="首字延迟">首字 ${st.ttft.toFixed(2)} s</span>
-        <span title="预填充（输入）速度">预填 ${st.pps?st.pps.toFixed(0):'—'} tok/s</span>
-        <span title="解码（输出）速度">解码 ${st.tps?st.tps.toFixed(1):'—'} tok/s</span>
+        <span title="预填充（输入）速度">预填 ${st.pps>0?st.pps.toFixed(0):'—'} tok/s</span>
+        <span title="解码（输出）速度">解码 ${st.tps>0?st.tps.toFixed(1):'—'} tok/s</span>
         <span title="输出 token 总数">输出 ${st.tokens} tok</span>
         ${st.prompt!=null?`<span title="输入 token">入 ${st.prompt} tok</span>`:''}
         ${st.hit!=null?`<span title="前缀缓存命中">缓存 ${st.hit.toFixed(0)}%</span>`:''}
@@ -3441,12 +3441,12 @@ function renderDeploy(){
 
 /* ---------- 聊天发送 ---------- */
 function pushChat(){ renderChat(); }
-const SSTAT = {model_ms:0, tool_ms:0, ttft_sum:0, ttft_n:0, tokens:0, rounds:0, steps:0};
+const SSTAT = {model_ms:0, tool_ms:0, ttft_sum:0, ttft_n:0, tokens:0, rounds:0, steps:0, dec_tokens:0, dec_ms:0};
 const TSTAT = {prompt:0, out:0, cached:0, last_prompt:0};
 function fmtDur(ms){ const s=Math.round(ms/1000); const m=Math.floor(s/60); return m? `${m} 分 ${s%60} 秒` : `${s} 秒`; }
 function updateSessStat(){
   const b=document.querySelector('#sessStatBtn');
-  const tps = SSTAT.model_ms>0 ? (SSTAT.tokens/(SSTAT.model_ms/1000)) : 0;
+  const tps = SSTAT.dec_ms>0 ? (SSTAT.dec_tokens/(SSTAT.dec_ms/1000)) : 0;
   if(b) b.textContent = `${SSTAT.rounds} 轮 · ${tps>0?tps.toFixed(0)+' tok/s':'—'}`;
   const set=(id,v)=>{ const e=document.querySelector(id); if(e) e.textContent=v; };
   set('#sp_model', fmtDur(SSTAT.model_ms));
@@ -3533,29 +3533,35 @@ async function send(){
   const tokens = usage?.completion_tokens ?? timings?.predicted_n ?? Math.max(1, Math.round(acc.length/1.7));
   const ttft = ((firstAt??endAt)-t0)/1000;
   const genS = Math.max(0.05,(endAt-(firstAt??endAt))/1000);
-  let tps = 0;
+  let tps = null;
   let decS = genS;
   if(timings?.predicted_ms>0 && timings?.predicted_n>0){
     decS = timings.predicted_ms/1000;
     tps = timings.predicted_n/decS;
-  } else if(timings?.predicted_per_second>0){
+  } else if(timings?.predicted_per_second>0 && timings.predicted_per_second<500){
     tps = timings.predicted_per_second;
     decS = tokens/Math.max(tps,0.1);
-  } else {
-    tps = tokens/genS;
   }
-  if(!(tps>0.5)) tps = tokens/genS;
+  // 没有引擎 timings 时，只有流式时间足够长才用墙钟估算；否则宁可显示 —
+  if(tps==null && genS>0.3){
+    const w = tokens/genS;
+    if(w>0 && w<500) tps = w;
+  }
+  if(tps!=null && !(tps>0.5)) tps = null;
   const inst = curInst();
   const total = usage?.total_tokens ?? (tokens + (timings?.prompt_n??0));
   const ctxpct = inst?.ctx ? (total/inst.ctx*100) : null;
   const cacheN = timings?.cache_n ?? 0, freshN = timings?.prompt_n ?? null;
   const promptTotal = freshN!=null ? cacheN + freshN : (usage?.prompt_tokens ?? null);
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
-  CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps:timings?.prompt_per_second??null}}); renderChat();
+  const ppsRaw = timings?.prompt_per_second;
+  const pps = (ppsRaw>10 && ppsRaw<5000) ? ppsRaw : null;
+  CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps}}); renderChat();
   const pTok = usage?.prompt_tokens ?? ((timings?.prompt_n??0)+(timings?.cache_n??0));
   const cTok = usage?.prompt_tokens_details?.cached_tokens ?? timings?.cache_n ?? 0;
   TSTAT.prompt += pTok; TSTAT.out += tokens; TSTAT.cached += cTok; TSTAT.last_prompt = pTok;
   SSTAT.model_ms += (decS>0?decS:genS)*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
+  if(tps!=null){ SSTAT.dec_tokens += tokens; SSTAT.dec_ms += decS*1000; }
   updateSessStat();
   persistSession();
 }
