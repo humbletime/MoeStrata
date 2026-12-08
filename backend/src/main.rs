@@ -1533,6 +1533,13 @@ async fn engine_speeds(app: Arc<App>) -> Value {
 
 fn unix_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
+async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"));
+    res
+}
+
 async fn api_system_live(State(app): State<Arc<App>>) -> Json<Value> {
     let mut v = system::live();
     v["engines"] = engine_speeds(app).await;
@@ -3966,6 +3973,7 @@ async fn main() -> Result<()> {
         .route("/api/dsh/apply", post(api_dsh_apply))
         .fallback_service(ui)
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(no_store))
         .with_state(app);
 
     let addr = std::env::var("MOESTRATA_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
