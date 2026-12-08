@@ -3468,6 +3468,146 @@ fn cache_key(body: &Value, headers: &HeaderMap) -> String {
     format!("ms-{}", &hex[..24])
 }
 
+// ---------------------------------------------------------------- AI 智能体团队
+fn teams_path() -> std::path::PathBuf { paths::config("teams.json") }
+fn load_teams() -> Vec<Value> {
+    std::fs::read_to_string(teams_path()).ok()
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()).unwrap_or_default()
+}
+fn save_teams(list: &[Value]) {
+    let p = teams_path();
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, serde_json::to_string_pretty(list).unwrap_or_default());
+}
+async fn team_ep(app: &Arc<App>, m: &Value) -> Result<(String, String, String), String> {
+    let src = m["source"].as_str().unwrap_or("");
+    if let Some(id) = src.strip_prefix("local:") {
+        let list = app.instances.lock().await.clone();
+        let inst = list.into_iter().find(|x| x.id == id).ok_or("成员实例不存在")?;
+        if inst.url.is_empty() { return Err(format!("{id} 没有地址（先拉起）")); }
+        let model = m["model"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string())
+            .or_else(|| None).unwrap_or_else(|| inst.id.clone());
+        let model = if m["model"].as_str().unwrap_or("").is_empty() {
+            served_model(&inst.url).await.unwrap_or(model)
+        } else { model };
+        return Ok((format!("{}/v1/chat/completions", inst.url.trim_end_matches('/')), model, String::new()));
+    }
+    if let Some(id) = src.strip_prefix("cloud:") {
+        let c = load_cloud().into_iter().find(|x| x.id == id).ok_or("云端 provider 不存在")?;
+        let (base, _h) = cloud_auth(&c);
+        let model = m["model"].as_str().filter(|x| !x.is_empty()).map(|x| x.to_string()).unwrap_or(c.model.clone());
+        return Ok((format!("{}/chat/completions", base.trim_end_matches('/')), model, c.api_key.clone()));
+    }
+    Err("未知成员来源".into())
+}
+async fn team_call(ep: &(String, String, String), system: &str, user: &str, max: u64) -> Result<(String, u64, f64), String> {
+    let body = json!({"model": ep.1, "stream": false, "max_tokens": max, "temperature": 0.3,
+        "messages":[{"role":"system","content":system},{"role":"user","content":user}]});
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    let mut r = cli.post(&ep.0).json(&body);
+    if !ep.2.is_empty() { r = r.header("Authorization", format!("Bearer {}", ep.2)); }
+    let resp = r.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("{}", resp.status())); }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let tok = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let ms = v["timings"]["predicted_ms"].as_f64().unwrap_or(0.0);
+    Ok((text, tok, ms))
+}
+async fn api_teams_get() -> Json<Value> { Json(json!({"ok": true, "teams": load_teams()})) }
+async fn api_teams_save(Json(body): Json<Value>) -> Json<Value> {
+    let mut t = body.get("team").cloned().unwrap_or(body);
+    if t["id"].as_str().unwrap_or("").is_empty() {
+        t["id"] = json!(format!("t{}", unix_secs()));
+    }
+    if t["name"].as_str().unwrap_or("").is_empty() { return Json(json!({"ok": false, "say": "团队要起个名字"})); }
+    let mut list = load_teams();
+    if let Some(p) = list.iter().position(|x| x["id"] == t["id"]) { list[p] = t.clone(); } else { list.push(t.clone()); }
+    save_teams(&list);
+    Json(json!({"ok": true, "team": t}))
+}
+async fn api_teams_delete(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("");
+    let mut list = load_teams(); list.retain(|x| x["id"].as_str() != Some(id));
+    save_teams(&list); Json(json!({"ok": true}))
+}
+async fn chat_team(app: Arc<App>, team: Value, req: &ChatReq) -> Response {
+    let t0 = std::time::Instant::now();
+    let user = req.messages.iter().rev().find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    if user.is_empty() { return (StatusCode::BAD_REQUEST, "团队请求缺 user").into_response(); }
+    let members = team["members"].as_array().cloned().unwrap_or_default();
+    if members.is_empty() { return (StatusCode::BAD_REQUEST, "团队没有成员").into_response(); }
+    let mut events = String::new();
+    let mut total_tokens: u64 = 0;
+    let role = |r: &str| members.iter().find(|m| m["role"].as_str() == Some(r));
+    let planner = role("planner").or_else(|| members.first()).cloned().unwrap();
+    let verifier = role("verifier").cloned().unwrap_or_else(|| planner.clone());
+    let workers: Vec<Value> = members.iter().filter(|m| m["role"].as_str() == Some("worker")).cloned().collect();
+    let (nid, nname) = (team["id"].as_str().unwrap_or(""), team["name"].as_str().unwrap_or("团队"));
+    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"plan","name":nname,"members":members.len()}})));
+
+    let pep = match team_ep(&app, &planner).await { Ok(v) => v, Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response() };
+    let plan_sys = "你是 AI 智能体团队的规划者。把用户任务拆成 2-4 个可并行子任务，只输出 JSON：{\"tasks\":[{\"title\":\"\",\"prompt\":\"\"}]}。不要输出别的。";
+    let plan_raw = match team_call(&pep, plan_sys, &user, 800).await {
+        Ok((t, tok, _)) => { total_tokens += tok; t }
+        Err(_) => String::new(),
+    };
+    let mut tasks: Vec<Value> = serde_json::from_str::<Value>(&plan_raw).ok()
+        .and_then(|v| v["tasks"].as_array().cloned()).unwrap_or_default();
+    tasks.truncate(4);
+    if tasks.is_empty() { tasks.push(json!({"title":"直接回答","prompt":user})); }
+    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"tasks","tasks":tasks}})));
+
+    let mut workers = workers;
+    if workers.is_empty() { workers = members.iter().filter(|m| m["role"].as_str() != Some("verifier")).cloned().collect(); }
+    if workers.is_empty() { workers.push(planner.clone()); }
+    let mut futs = vec![];
+    for (i, task) in tasks.iter().enumerate() {
+        let m = workers[i % workers.len()].clone();
+        let app2 = app.clone();
+        let prompt = task["prompt"].as_str().unwrap_or(&user).to_string();
+        let title = task["title"].as_str().unwrap_or("子任务").to_string();
+        futs.push(async move {
+            let ep = team_ep(&app2, &m).await?;
+            let (text, tok, _) = team_call(&ep, "你是团队成员，只完成分配给你的子任务；给出可合并进最终答案的事实与结论，不要寒暄。", &prompt, 1200).await?;
+            Ok::<_, String>((title, text, tok))
+        });
+    }
+    let results = futures_util::future::join_all(futs).await;
+    let mut merged = String::new();
+    let mut texts = vec![];
+    for r in results {
+        match r {
+            Ok((title, text, tok)) => { total_tokens += tok; events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"worker","title":title,"text":text.chars().take(4000).collect::<String>()}}))); texts.push(format!("## {title}\n{text}")); }
+            Err(e) => { events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"worker_error","error":e}}))); }
+        }
+    }
+    merged = texts.join("\n\n");
+    if merged.is_empty() { return (StatusCode::BAD_GATEWAY, Json(json!({"error":"所有成员都失败了"}))).into_response(); }
+
+    let vep = match team_ep(&app, &verifier).await { Ok(v) => v, Err(_) => pep.clone() };
+    let vsys = "你是团队的校验者/主编。合并下面多个成员的结果，去重、消矛盾、补关键推理，直接输出给用户的最终中文答案；不要提成员名字和内部流程。";
+    let vuser = format!("用户任务：\n{user}\n\n成员结果：\n{merged}");
+    let (final_text, vtok, vms) = team_call(&vep, vsys, &vuser, 1600).await.unwrap_or((merged.clone(), 0, 0.0));
+    total_tokens += vtok;
+    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"merge"}})));
+    for chunk in final_text.chars().collect::<Vec<_>>().chunks(120) {
+        let s: String = chunk.iter().collect();
+        events.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":s}}]})));
+    }
+    let wall = t0.elapsed().as_secs_f64().max(0.05);
+    let tokens = total_tokens;
+    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"done","wall_s":wall,"members":members.len()}})));
+    events.push_str(&format!("data: {}\n\n", json!({"moestrata_stats":{"team":true,"name":nname,"ttft":0.0,
+        "prompt_tokens":0,"completion_tokens":tokens,"predicted_n":tokens,"predicted_ms":wall*1000.0,
+        "predicted_per_second": if wall>0.0 { tokens as f64/wall } else {0.0},"cache_n":0}})));
+    events.push_str("data: [DONE]\n\n");
+    Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .body(Body::from(events)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn api_v1_models(State(app): State<Arc<App>>) -> Json<Value> {
     let list = app.instances.lock().await.clone();
     let mut data = vec![];
@@ -3479,11 +3619,23 @@ async fn api_v1_models(State(app): State<Arc<App>>) -> Json<Value> {
         data.push(json!({"id": m.id, "object": "model", "owned_by": "moestrata",
                          "name": m.name, "engine": m.engine, "alive": alive, "port": m.port}));
     }
+    for t in load_teams() {
+        data.push(json!({"id": format!("team:{}", t["id"].as_str().unwrap_or("")), "object": "model",
+            "owned_by": "moestrata-team", "name": t["name"], "team": true}));
+    }
     Json(json!({"object": "list", "data": data}))
 }
 
 async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
     let wanted = body["model"].as_str().unwrap_or("").to_string();
+    if let Some(tid) = wanted.strip_prefix("team:") {
+        let team = load_teams().into_iter().find(|t| t["id"].as_str() == Some(tid));
+        let Some(team) = team else { return (StatusCode::NOT_FOUND, "没有这个团队").into_response() };
+        let req = ChatReq { instance: wanted.clone(), model: wanted.clone(), messages: body["messages"].as_array().cloned().unwrap_or_default(),
+            stream: true, advanced: false, adv_perm: String::new(), adv_web: false, adv_reason: false, reasoning: false,
+            max_tokens: body["max_tokens"].as_u64() };
+        return chat_team(app.clone(), team, &req).await;
+    }
     let Some(inst) = pick_instance(&app, &wanted).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
     };
@@ -3842,6 +3994,11 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
 }
 
 async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Response {
+    if let Some(tid) = req.instance.strip_prefix("team:") {
+        let team = load_teams().into_iter().find(|t| t["id"].as_str() == Some(tid));
+        let Some(team) = team else { return (StatusCode::NOT_FOUND, "没有这个团队").into_response() };
+        return chat_team(app.clone(), team, &req).await;
+    }
     if let Some(cid) = req.instance.strip_prefix("cloud:") {
         let Some(c) = load_cloud().into_iter().find(|x| x.id == cid) else {
             return (StatusCode::NOT_FOUND, Json(json!({"error":"云端 provider 不存在"}))).into_response();
@@ -4012,6 +4169,8 @@ async fn main() -> Result<()> {
         .route("/api/instances/:id/ai_tune", post(api_ai_tune))
         .route("/api/instances/:id/tune_status", get(api_tune_status))
         .route("/api/tuning/settings", get(api_tuning_settings).post(api_tuning_settings_set))
+        .route("/api/teams", get(api_teams_get).post(api_teams_save))
+        .route("/api/teams/delete", post(api_teams_delete))
         .route("/api/instances/:id/tune_strategy", get(api_tune_strategy))
         .route("/api/instances/:id/tune_plan", post(api_tune_plan))
         .route("/api/tune/deps/install", post(api_tune_deps_install))
