@@ -3543,7 +3543,9 @@ async fn chat_team(app: Arc<App>, team: Value, req: &ChatReq) -> Response {
     let role = |r: &str| members.iter().find(|m| m["role"].as_str() == Some(r));
     let planner = role("planner").or_else(|| members.first()).cloned().unwrap();
     let verifier = role("verifier").cloned().unwrap_or_else(|| planner.clone());
-    let workers: Vec<Value> = members.iter().filter(|m| m["role"].as_str() == Some("worker")).cloned().collect();
+    let wroles = ["worker","nsfw","research","coding","summarizer"];
+    let workers: Vec<Value> = members.iter()
+        .filter(|m| wroles.contains(&m["role"].as_str().unwrap_or(""))).cloned().collect();
     let (nid, nname) = (team["id"].as_str().unwrap_or(""), team["name"].as_str().unwrap_or("团队"));
     events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"plan","name":nname,"members":members.len()}})));
 
@@ -3560,7 +3562,8 @@ async fn chat_team(app: Arc<App>, team: Value, req: &ChatReq) -> Response {
     events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"tasks","tasks":tasks}})));
 
     let mut workers = workers;
-    if workers.is_empty() { workers = members.iter().filter(|m| m["role"].as_str() != Some("verifier")).cloned().collect(); }
+    if workers.is_empty() { workers = members.iter()
+        .filter(|m| !["verifier","vision","router"].contains(&m["role"].as_str().unwrap_or(""))).cloned().collect(); }
     if workers.is_empty() { workers.push(planner.clone()); }
     let mut futs = vec![];
     for (i, task) in tasks.iter().enumerate() {

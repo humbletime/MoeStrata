@@ -30,7 +30,7 @@
   --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
   --sh-1:0 1px 2px rgba(0,0,0,.28);
   --sh-2:0 10px 30px rgba(0,0,0,.36);
-  --sh-3:0 30px 90px rgba(0,0,0,.62);
+  --sh-3:0 18px 48px rgba(0,0,0,.32),0 2px 10px rgba(0,0,0,.22);
   --ease:cubic-bezier(.2,.7,.2,1);
 }
 *,*::before,*::after{box-sizing:border-box}
@@ -386,11 +386,11 @@ tbody tr:hover td{background:rgba(255,255,255,.018)}
 
 /* ───────────────────────────── 弹层 ───────────────────────────── */
 .modal{position:fixed;inset:0;z-index:100;display:none;align-items:center;justify-content:center;padding:26px;
-  background:rgba(5,5,8,.62);backdrop-filter:blur(6px);animation:fadeIn .16s ease}
+  background:rgba(4,4,7,.58);animation:fadeIn .16s ease}
 .modal.open{display:flex}
 .sheet{position:relative;width:min(880px,100%);max-height:min(86vh,900px);overflow:auto;
   background:linear-gradient(180deg,#17171d,#131318);border:1px solid #2c2c37;border-radius:var(--r-xl);
-  padding:22px 24px;box-shadow:var(--sh-3),0 1px 0 rgba(255,255,255,.04) inset;animation:sheetIn .2s var(--ease)}
+  padding:22px 24px;box-shadow:0 1px 2px rgba(0,0,0,.45),0 8px 22px rgba(0,0,0,.18);animation:sheetIn .2s var(--ease)}
 .sheet h3{font-size:var(--fs-15);font-weight:600;letter-spacing:-.005em;padding-right:28px}
 .sheet .sub{font-size:var(--fs-12);color:var(--tx-3);margin-top:5px;margin-bottom:14px;line-height:1.6}
 .sheet-foot{display:flex;gap:var(--s2);margin-top:18px;flex-wrap:wrap;align-items:center}
@@ -2881,41 +2881,79 @@ function teamSources(){
   (CLOUD||[]).filter(c=>c.enabled!==false).forEach(c=>opts.push([`cloud:${c.id}`,`云端 · ${c.name||c.id}`]));
   return opts;
 }
+let TM_MEMBERS=[], TM_ID=null;
+const TEAM_ROLES=[['','不选择'],['planner','规划者（拆任务）'],['worker','工作成员（执行）'],['verifier','校验者（合并/审稿）'],['vision','视觉（看图/OCR）'],['nsfw','NSFW 内容'],['research','研究 / 检索'],['coding','编码'],['summarizer','摘要 / 压缩'],['router','路由（只分派）']];
 function teamSheet(id){
   const t=TEAMS.find(x=>x.id===id)||{name:'',members:[]};
-  const get=r=>(t.members||[]).find(m=>m.role===r)?.source||'';
-  const src=()=>teamSources();
-  const sel=(role,label)=>{
-    const v=get(role);
-    return `<label class="field"><span>${label}</span><select data-role="${role}"><option value="">— 不设置 —</option>
-      ${src().map(([k,n])=>`<option value="${esc(k)}" ${v===k?'selected':''}>${esc(n)}</option>`).join('')}</select></label>`;
-  };
+  TM_ID=id||null; TM_MEMBERS=JSON.parse(JSON.stringify(t.members||[]));
+  if(!TM_MEMBERS.length) TM_MEMBERS=[{source:'',role:'planner'},{source:'',role:'worker'}];
   openSheet(`<h3>AI 智能体团队</h3>
-    <div class="sub">规划者拆任务，工作成员并行执行，校验者合并成最终答案。成员可以是本地实例或云端 API。</div>
+    <div class="sub">成员可以任意加/删，每个成员单独选分工；本地实例和云端 API 可混排。</div>
     <label class="field"><span>团队名称</span><input id="tm_name" value="${esc(t.name||'')}" placeholder="例如：推理+视觉特攻队"></label>
-    <div class="grid2" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px">
-      ${sel('planner','规划者（拆任务）')}
-      ${sel('worker','工作成员（执行）')}
-      ${sel('verifier','校验者（合并/审稿）')}
-      ${sel('vision','视觉成员（可选）')}
+    <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 6px">
+      <div class="sub" style="margin:0">成员与分工</div>
+      <div style="display:flex;gap:6px"><button class="btn sm" id="tm_add">＋ 添加成员</button><button class="btn sm" id="tm_cloud">＋ 云端 API</button></div>
     </div>
-    <div class="mut sm" style="margin-top:8px">工作成员可以重复添加；当前 MVP 每位角色一个成员，规划者默认兼任校验者。</div>
+    <div id="tm_rows"></div>
+    <div class="mut sm" style="margin-top:6px">「不选择」的成员不参与编排；规划者默认兼校验者。</div>
     <div class="sheet-foot"><button class="btn pri" id="tm_save">保存团队</button>
       ${id?`<button class="btn dan" id="tm_del">删除</button>`:''}
-      <button class="btn" onclick="closeSheet()">取消</button></div>`, 620);
-  const save=document.querySelector('#tm_save');
-  save.onclick=async()=>{
+      <button class="btn" onclick="closeSheet()">取消</button></div>`, 720);
+  const paint=()=>{
+    const box=document.querySelector('#tm_rows'); if(!box) return;
+    const srcs=teamSources();
+    box.innerHTML=TM_MEMBERS.map((m,i)=>`<div class="mrow" data-i="${i}" style="align-items:center;gap:8px">
+      <select data-src="${i}" style="flex:1.4">${srcs.map(([k,n])=>`<option value="${esc(k)}" ${m.source===k?'selected':''}>${esc(n)}</option>`).join('')}
+        <option value="__newcloud__" ${m.source==='__newcloud__'?'selected':''}>＋ 添加云端 API…</option></select>
+      <select data-role="${i}" style="flex:1">${TEAM_ROLES.map(([k,n])=>`<option value="${k}" ${m.role===k?'selected':''}>${esc(n)}</option>`).join('')}</select>
+      <button class="btn sm dan" data-rm="${i}">移除</button></div>`).join('') || '<div class="mut sm">还没有成员</div>';
+    box.querySelectorAll('[data-src]').forEach(sel=>sel.onchange=()=>{
+      const i=+sel.dataset.src;
+      if(sel.value==='__newcloud__'){ quickCloud(i); return; }
+      TM_MEMBERS[i].source=sel.value;
+    });
+    box.querySelectorAll('[data-role]').forEach(sel=>sel.onchange=()=>{ TM_MEMBERS[+sel.dataset.role].role=sel.value; });
+    box.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>{ TM_MEMBERS.splice(+b.dataset.rm,1); paint(); });
+  };
+  paint();
+  document.querySelector('#tm_add').onclick=()=>{ TM_MEMBERS.push({source:'',role:''}); paint(); };
+  document.querySelector('#tm_cloud').onclick=()=>quickCloud(-1);
+  document.querySelector('#tm_save').onclick=async()=>{
     const name=document.querySelector('#tm_name').value.trim(); if(!name){ toast('先起个名字','warn'); return; }
-    const members=[];
-    document.querySelectorAll('[data-role]').forEach(s=>{ if(s.value) members.push({source:s.value,role:s.dataset.role}); });
+    const members=TM_MEMBERS.filter(m=>m.source).map(m=>({source:m.source, role:m.role||''}));
     if(!members.length){ toast('至少加一个成员','warn'); return; }
     const r=await j('/api/teams',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({team:{id:id||('t'+Date.now()),name,members}})});
+      body:JSON.stringify({team:{id:TM_ID||('t'+Date.now()),name,members}})});
     if(!r.ok){ toast(r.say||'保存失败','err'); return; }
     closeSheet(); await loadTeams(); if(VIEW==='teams') renderTeams();
   };
   const del=document.querySelector('#tm_del');
   if(del) del.onclick=async()=>{ await j('/api/teams/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})}); closeSheet(); await loadTeams(); if(VIEW==='teams') renderTeams(); };
+}
+async function quickCloud(setRow){
+  openSheet(`<h3>添加云端 API</h3><div class="sub">和云端 API 页相同的接入方式；保存后自动出现在团队成员里。</div>
+    <div class="form-grid"><label class="field"><span>ID</span><input id="qc_id" placeholder="deepseek"></label>
+      <label class="field"><span>名称</span><input id="qc_name" placeholder="DeepSeek"></label>
+      <label class="field wide"><span>Base URL</span><input id="qc_url" placeholder="https://api.deepseek.com/v1"></label>
+      <label class="field wide"><span>API Key</span><input id="qc_key" type="password" placeholder="sk-…"></label>
+      <label class="field wide"><span>模型</span><input id="qc_model" placeholder="deepseek-chat"></label></div>
+    <div class="sheet-foot"><button class="btn pri" id="qc_save">保存并加入</button>
+      <button class="btn" onclick="closeSheet()">取消</button></div>`, 600);
+  document.querySelector('#qc_save').onclick=async()=>{
+    const body={id:document.querySelector('#qc_id').value.trim(), name:document.querySelector('#qc_name').value.trim(),
+      base_url:document.querySelector('#qc_url').value.trim(), api_key:document.querySelector('#qc_key').value.trim(),
+      model:document.querySelector('#qc_model').value.trim(), enabled:true};
+    if(!body.base_url||!body.model){ toast('地址和模型必填','warn'); return; }
+    if(!body.id) body.id='cloud'+Date.now();
+    const r=await j('/api/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok){ toast(r.say||'保存失败','err'); return; }
+    closeSheet();
+    try{ CLOUD=((await j('/api/cloud')).providers||[]); }catch(e){}
+    if(setRow>=0 && TM_MEMBERS[setRow]) TM_MEMBERS[setRow].source='cloud:'+body.id;
+    else TM_MEMBERS.push({source:'cloud:'+body.id,role:''});
+    teamSheet(TM_ID); // 重开团队窗口，保留当前成员
+    toast('云端 API 已加入团队','ok');
+  };
 }
 function renderTeams(){
   $('#view').innerHTML=`<div class="page">
