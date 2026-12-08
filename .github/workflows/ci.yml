@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo check
+        run: cargo check --release --manifest-path backend/Cargo.toml
+      - name: build (linux smoke)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --manifest-path backend/Cargo.toml
+          ./scripts/smoke.sh backend/target/release/moestrata
+
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node --check shell/main.js
+      - name: shell scripts syntax
+        run: bash -n scripts/build-backend.sh scripts/package.sh scripts/install.sh scripts/smoke.sh

@@ -1,0 +1,88 @@
+name: build-release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: win
+          - os: macos-latest
+            target: mac
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build backend
+        run: cargo build --release --manifest-path backend/Cargo.toml
+      - name: Stage backend
+        shell: bash
+        run: |
+          mkdir -p dist/backend
+          if [ -f backend/target/release/moestrata.exe ]; then
+            cp backend/target/release/moestrata.exe dist/backend/
+          else
+            cp backend/target/release/moestrata dist/backend/
+          fi
+      - name: Install shell deps
+        working-directory: shell
+        run: npm install --no-audit --no-fund
+      - name: Package
+        working-directory: shell
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          if [ "${{ matrix.target }}" = "linux" ]; then
+            npx electron-builder --linux AppImage deb --publish never
+          elif [ "${{ matrix.target }}" = "win" ]; then
+            npx electron-builder --win nsis zip --publish never
+          else
+            npx electron-builder --mac dmg zip --publish never
+          fi
+      - name: Checksums
+        shell: bash
+        run: |
+          cd shell/dist
+          for f in *.AppImage *.deb *.exe *.zip *.dmg; do
+            [ -f "$f" ] || continue
+            openssl dgst -sha256 -r "$f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moestrata-${{ matrix.target }}
+          path: |
+            shell/dist/*.AppImage
+            shell/dist/*.deb
+            shell/dist/*.exe
+            shell/dist/*.zip
+            shell/dist/*.dmg
+            shell/dist/SHA256SUMS.txt
+          if-no-files-found: warn
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**
+          generate_release_notes: true

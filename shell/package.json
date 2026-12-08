@@ -1,0 +1,84 @@
+{
+  "name": "moestrata",
+  "version": "0.1.0",
+  "description": "Local LLM deployment, tuning and chat desktop app",
+  "main": "main.js",
+  "author": {
+    "name": "MoeStrata contributors",
+    "email": "dev@moestrata.local"
+  },
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --publish never",
+    "dist:linux": "electron-builder --linux AppImage deb --publish never",
+    "dist:win": "electron-builder --win nsis zip --publish never",
+    "dist:mac": "electron-builder --mac dmg zip --publish never"
+  },
+  "devDependencies": {
+    "electron": "^31.7.7",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "io.moestrata.app",
+    "productName": "MoeStrata",
+    "artifactName": "MoeStrata-${version}-${os}-${arch}.${ext}",
+    "files": [
+      "main.js",
+      "preload.js",
+      "winctl-fallback.js",
+      "icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/backend",
+        "to": "backend"
+      },
+      {
+        "from": "../ui",
+        "to": "ui"
+      },
+      {
+        "from": "../tools",
+        "to": "tools"
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "icon.png",
+      "maintainer": "MoeStrata contributors <dev@moestrata.local>"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "icon.png",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "../packaging/macos/entitlements.mac.plist",
+      "entitlementsInherit": "../packaging/macos/entitlements.mac.plist"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "allowScripts": {
+    "electron@31.7.7": true
+  },
+  "homepage": "https://github.com/moestrata/moestrata"
+}

@@ -1,0 +1,3829 @@
+//! MoeStrata —— 本地模型部署器 + Agent 对话 + 模型市场 + 推理引擎管理。
+//! 单个 axum 进程，前端是静态页面（ui/index.html），后端全部 Rust。
+
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use anyhow::Result;
+use axum::{
+    body::Body,
+    extract::{Path as AxPath, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use futures_util::StreamExt;
+use tokio::{process::Child, sync::Mutex};
+
+mod advisor;
+mod assets;
+mod paths;
+mod engines;
+mod install;
+mod system;
+mod sessions;
+mod convert;
+mod storage;
+mod tuner;
+use engines::Instance;
+use tower_http::{cors::CorsLayer, services::ServeDir};
+
+use paths::home as moe_home;
+
+/// 跨平台按偏移写文件（断点续传分块）
+pub fn write_at(file: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    { std::os::unix::fs::FileExt::write_at(file, buf, off).map(|_| ()) }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_write(buf, off).map(|_| ())
+    }
+}
+
+// ---------------------------------------------------------------- engines
+#[derive(Clone, Serialize)]
+struct EngineDef {
+    id: &'static str,
+    name: &'static str,
+    repo: &'static str,
+    kind: &'static str,      // 分类：runtime / cache / frontend / plugin
+    bin: &'static str,
+    platforms: &'static [&'static str],
+    accel: &'static [&'static str],
+    note: &'static str,
+    metric: &'static str,
+}
+
+const ENGINES: &[EngineDef] = &[
+    // ── 运行时：通用 ──
+    EngineDef { id: "llamacpp", name: "llama.cpp", repo: "ggml-org/llama.cpp", kind: "runtime",
+        bin: "llama-server", platforms: &["linux","macos","win"], accel: &["cpu","cuda","vulkan","metal","rocm"],
+        note: "CPU/GPU 混合推理，GGUF 通吃；ncmoe 分层卸载，-ub 31 是预填拐点", metric: "27B Q4_K_S 40–75 t/s" },
+    EngineDef { id: "ollama", name: "Ollama", repo: "ollama/ollama", kind: "runtime",
+        bin: "ollama", platforms: &["linux","macos","win"], accel: &["cpu","cuda","metal","rocm"],
+        note: "一键下载/启动，Modelfile 管理；底层也是 llama.cpp", metric: "约 14 t/s（M3 Ultra 参考）" },
+    EngineDef { id: "basalt", name: "Basalt", repo: "jesdga95/basalt", kind: "runtime",
+        bin: "basalt", platforms: &["linux"], accel: &["cuda","nvfp4"],
+        note: "显存与内存分档托管，专家缓存 + 草稿预测；需 Blackwell + .basalt 包", metric: "321–363 t/s（双卡 128G）" },
+    EngineDef { id: "vllm", name: "vLLM", repo: "vllm-project/vllm", kind: "runtime",
+        bin: "vllm", platforms: &["linux"], accel: &["cuda","rocm","tpu"],
+        note: "吞吐优先的服务端引擎，PagedAttention；单卡小显存不划算", metric: "" },
+    EngineDef { id: "sglang", name: "SGLang", repo: "sgl-project/sglang", kind: "runtime",
+        bin: "sglang", platforms: &["linux"], accel: &["cuda","rocm"],
+        note: "RadixAttention 前缀复用，适合高并发与结构化生成", metric: "" },
+    EngineDef { id: "mlx", name: "MLX / mlx-lm", repo: "ml-explore/mlx", kind: "runtime",
+        bin: "mlx_lm.generate", platforms: &["macos"], accel: &["metal"],
+        note: "Apple Silicon 原生框架，MLX 量化权重；Mac 上的首选底座", metric: "" },
+    EngineDef { id: "ninfer", name: "NInfer", repo: "NVIDIA/ninfer", kind: "runtime",
+        bin: "ninfer-serve", platforms: &["linux","win"], accel: &["cuda","nvfp4"],
+        note: "社区版覆盖多显卡，KVMem 整合版可省长对话显存；需先把 GGUF 转 NInfer 包", metric: "147.7 t/s（单卡 5090 27B NVFP4）" },
+    EngineDef { id: "strata", name: "Strata", repo: "strata-engine/strata", kind: "runtime",
+        bin: "strata", platforms: &["linux","win"], accel: &["cuda"],
+        note: "热专家留显存、其余交 CPU，让小显存跑大 MoE；配 12GB 卡要 64GB 系统内存", metric: "53.2 t/s（12G 卡 60K 上下文）" },
+    EngineDef { id: "ikt", name: "KTransformers", repo: "kvcache-ai/ktransformers", kind: "runtime",
+        bin: "ktransformers", platforms: &["linux"], accel: &["cuda","cpu"],
+        note: "CPU/GPU 联合计算，配 SGLang-KT 做显卡分担；671B 需 192–256GB 内存", metric: "约 14 t/s（4090 24G + 256G DDR5）" },
+    EngineDef { id: "ikllamacpp", name: "ik_llama.cpp", repo: "ikawrakow/ik_llama.cpp", kind: "runtime",
+        bin: "llama-server", platforms: &["linux","win"], accel: &["cpu","cuda"],
+        note: "强化 CPU 与 NVIDIA 推理，兼容 llama-swap 统一入口", metric: "22.41 / 12.85 t/s（ik / 主线对比）" },
+    EngineDef { id: "llamampere", name: "llamAmpere", repo: "AmpereComputing/llama.cpp", kind: "runtime",
+        bin: "llama-server", platforms: &["linux","win"], accel: &["cuda","ampere"],
+        note: "针对 RTX 30 系（Ampere）优化，按显存容量给运行预设", metric: "104.28 t/s（RTX 3090 27B）" },
+    EngineDef { id: "gufo", name: "gufo", repo: "gufo-ai/gufo", kind: "runtime",
+        bin: "gufo", platforms: &["linux"], accel: &["rocm","strix-halo"],
+        note: "AMD Strix Halo 专项：对话与对话状态复用", metric: "70.56 t/s（Strix Halo 128G）" },
+    EngineDef { id: "exo", name: "exo", repo: "exo-explore/exo", kind: "runtime",
+        bin: "exo", platforms: &["macos","linux"], accel: &["metal","thunderbolt"],
+        note: "MLX 分布式运行，多台 Mac 聚合内存跑超大模型；TBS/RDMA 需配套硬件", metric: "19.5 → 31.9 t/s（4 台 M3 Ultra）" },
+    EngineDef { id: "tqllm", name: "tqllm", repo: "turboderp-org/exllamav2", kind: "runtime",
+        bin: "tqllm", platforms: &["linux","win"], accel: &["cuda","dfash2"],
+        note: "DFlash2 加速生成，内置 TqCache 扩上下文；需匹配主模型的草稿模型", metric: "50.6 → 131 t/s（开/关 DFash2）" },
+    EngineDef { id: "edge0", name: "Edge0", repo: "edge0-ai/edge0", kind: "runtime",
+        bin: "edge0", platforms: &["macos"], accel: &["metal"],
+        note: "配套模型 + 引擎一起优化，减少运行 MoE 的活跃内存", metric: "14.9–17.7 t/s（M4 Pro 24G）" },
+    EngineDef { id: "maya", name: "project-maya", repo: "project-maya/maya", kind: "runtime",
+        bin: "maya", platforms: &["linux"], accel: &["cuda"],
+        note: "权重自动分层到显存/内存/SSD，消费级卡跑大模型", metric: "30+ / 27 t/s（5090 / 3090）" },
+    EngineDef { id: "ds4", name: "ds4 / DwarfStar", repo: "dwarfstar/ds4", kind: "runtime",
+        bin: "ds4", platforms: &["linux","macos"], accel: &["cpu","ssd-stream"],
+        note: "低比特 + SSD 按需加载，降低超大模型的内存需求", metric: "7–8 t/s（M5 Max 128G）" },
+    EngineDef { id: "inferrsd", name: "inferrsd", repo: "inferrsd/inferrsd", kind: "runtime",
+        bin: "inferrsd", platforms: &["linux","win"], accel: &["cuda","ssd"],
+        note: "标准 GGUF + SSD 专家加载，显存不够时把专家放盘", metric: "7.27 t/s（4090 + DeekSeek 671B）" },
+    EngineDef { id: "colibri", name: "colibri", repo: "colibri-ai/colibri", kind: "runtime",
+        bin: "colibri", platforms: &["linux"], accel: &["cpu","ssd"],
+        note: "容量优先：模型从 SSD 读入，压低系统内存占用；冷启动 10–20 s/token", metric: "0.05–0.1 t/s（冷）" },
+    EngineDef { id: "mtslx", name: "MTPLX", repo: "mtplx/mtplx", kind: "runtime",
+        bin: "mtplx", platforms: &["macos"], accel: &["metal","mtp"],
+        note: "利用模型自带多词预测加速生成，需 MTP 头 + 匹配草稿权重", metric: "125.8 t/s（M5 Max）" },
+    EngineDef { id: "splash", name: "Splash", repo: "splash-ai/splash", kind: "runtime",
+        bin: "splash", platforms: &["macos"], accel: &["metal","dfash2"],
+        note: "Metal 内核 + DFlash2 草稿；需 M3+ 与 macOS 26.4+", metric: "92 / 17 t/s（Splash / llama.cpp）" },
+    EngineDef { id: "tensorfold", name: "TensorFold", repo: "tensorfold/tensorfold", kind: "runtime",
+        bin: "tensorfold", platforms: &["macos"], accel: &["metal","dfash2"],
+        note: "DFlash2 多候选验证，单人生成提速；需加载独立草稿模型", metric: "26–27 → 189 t/s" },
+    EngineDef { id: "yasakani", name: "YASAKANI", repo: "yasakani/yasakani", kind: "runtime",
+        bin: "yasakani", platforms: &["linux","win"], accel: &["cuda"],
+        note: "代码编辑专项：批量验证原文片段，需配套 .yskn 模型", metric: "529 / 1241 t/s（写码/编辑）" },
+    // ── 缓存 / 加速插件 ──
+    EngineDef { id: "kvmem", name: "KVMem", repo: "kvmem/kvmem", kind: "cache",
+        bin: "kvmem", platforms: &["linux","win","macos"], accel: &["cuda","metal"],
+        note: "长短对话分层缓存：显存 + 系统内存 + SSD；NInfer/llama.cpp/Polystrata 适配", metric: "38.15 t/s（256K 工具历史）" },
+    EngineDef { id: "tqcache", name: "TqCache", repo: "turboderp-org/tqcache", kind: "cache",
+        bin: "tqcache", platforms: &["linux","win"], accel: &["cuda"],
+        note: "把显存放不下的旧对话缓存移到系统内存，扩大可用上下文", metric: "70 t/s（256K 上下文）" },
+    EngineDef { id: "splash-cache", name: "Splash 持久缓存", repo: "splash-ai/splash", kind: "cache",
+        bin: "", platforms: &["macos"], accel: &["metal","ssd"],
+        note: "从 SSD 复用已处理的提示，重启后仍可跨重启保留", metric: "0.282 s 缓存命中首字" },
+    EngineDef { id: "rapidmlx", name: "Rapid-MLX", repo: "rapid-mlx/rapid-mlx", kind: "cache",
+        bin: "rapid-mlx", platforms: &["macos"], accel: &["metal"],
+        note: "复用提示前缀与模型状态，减少多轮工具调用重复计算", metric: "0.49 → 0.19 s 首字" },
+    // ── 前端 / 统一入口 ──
+    EngineDef { id: "lmstudio", name: "LM Studio", repo: "lmstudio-ai/lms", kind: "frontend",
+        bin: "lms", platforms: &["linux","macos","win"], accel: &["cuda","metal","vulkan"],
+        note: "图形界面完成下载与聊天，内置 llama.cpp，Mac 可选 MLX", metric: "15–30 t/s（M5 Max 27B Q4）" },
+    EngineDef { id: "unsloth", name: "Unsloth Desktop", repo: "unslothai/unsloth", kind: "frontend",
+        bin: "", platforms: &["linux","macos","win"], accel: &["cuda","metal"],
+        note: "聊天 + 微调一站，可接 Ollama/llama.cpp/vLLM", metric: "约 34 t/s（M3 Ultra）" },
+    EngineDef { id: "omlx", name: "oMLX", repo: "omlx/omlx", kind: "frontend",
+        bin: "omlx", platforms: &["macos"], accel: &["metal"],
+        note: "统一聊天/看图/检索模型，多工具共用服务", metric: "56.6 / 190.2 t/s" },
+    EngineDef { id: "llamaswap", name: "llama-swap", repo: "mostlygeek/llama-swap", kind: "frontend",
+        bin: "llama-swap", platforms: &["linux","macos","win"], accel: &["cuda","metal","cpu"],
+        note: "统一入口 + 模型切换，配 llama-sleep 加速切换", metric: "10.3 → 2.1 s 切换" },
+    EngineDef { id: "shimmy", name: "shimmy", repo: "shimmy/shimmy", kind: "frontend",
+        bin: "shimmy", platforms: &["linux","macos","win"], accel: &["cuda","metal"],
+        note: "单可执行文件提供模型接口，便于脚本与小工具接入", metric: "约 42.5 t/s" },
+];
+
+#[derive(Clone, Serialize)]
+struct VersionInfo { latest: Option<String>, published: Option<String>, url: Option<String>, checked_at: u64 }
+
+type VerCache = Arc<Mutex<HashMap<String, VersionInfo>>>;
+
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }
+
+async fn which(bin: &str) -> Option<String> {
+    let out = tokio::process::Command::new("sh")
+        .arg("-c").arg(format!("command -v {bin} 2>/dev/null || true"))
+        .output().await.ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+async fn version_of_path(path: &str) -> Option<String> {
+    let out = tokio::process::Command::new(path).arg("--version")
+        .env("LD_LIBRARY_PATH", "/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64")
+        .output().await.ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let first = if !s.is_empty() { s.lines().next()?.to_string() }
+                else if !e.is_empty() { e.lines().next()?.to_string() }
+                else { return None };
+    if first.contains("unknown argument") || first.contains("error") {
+        // basalt 没有 --version，退回 git describe（源码目录就是安装目录）
+        let out = tokio::process::Command::new("git")
+            .args(["-C", "/data/apps/basalt", "describe", "--tags", "--always"])
+            .output().await.ok()?;
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return if v.is_empty() { Some(first) } else { Some(format!("git {v}")) };
+    }
+    Some(first)
+}
+
+async fn latest_release(repo: &str, cache: &VerCache) -> VersionInfo {
+    {
+        let c = cache.lock().await;
+        if let Some(v) = c.get(repo) {
+            if now().saturating_sub(v.checked_at) < 300 { return v.clone(); }
+        }
+    }
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().unwrap();
+    let mut info = VersionInfo { latest: None, published: None, url: None, checked_at: now() };
+    // releases.atom 不带 API 限流，拿得到最新 tag 与发布时间
+    if let Ok(r) = cli.get(format!("https://github.com/{repo}/releases.atom"))
+        .header("User-Agent", "MoeStrata/0.1").send().await
+    {
+        if let Ok(text) = r.text().await {
+            if let Some(i) = text.find("<entry>") {
+                let rest = &text[i..];
+                let grab = |key: &str| -> Option<String> {
+                    let a = rest.find(&format!("<{key}>"))? + key.len() + 2;
+                    let b = rest[a..].find(&format!("</{key}>"))? + a;
+                    Some(rest[a..b].to_string())
+                };
+                if let Some(id) = grab("id") {
+                    // tag:github.com,2008:Repository/123/v0.5.7 → v0.5.7
+                    info.latest = id.rsplit('/').next().map(|s| s.to_string());
+                }
+                info.published = grab("updated");
+                if let Some(l) = grab("link") { info.url = Some(l.trim().to_string()).filter(|s| s.starts_with("http")); }
+                if info.url.is_none() {
+                    info.url = Some(format!("https://github.com/{repo}/releases"));
+                }
+            }
+        }
+    }
+    cache.lock().await.insert(repo.to_string(), info.clone());
+    info
+}
+
+// ---------------------------------------------------------------- instances
+fn instances_path() -> PathBuf { paths::home().join("config/instances.json") }
+
+fn load_instances() -> Vec<Instance> {
+    std::fs::read_to_string(instances_path()).ok()
+        .and_then(|s| serde_json::from_str::<Vec<Instance>>(&s).ok())
+        .unwrap_or_else(default_instances)
+}
+
+fn default_instances() -> Vec<Instance> {
+    vec![
+        Instance { id: "qwen38-nvfp4".into(), name: "Qwen3.8-Flash-Next NVFP4 · Basalt 单卡".into(),
+            engine: "basalt".into(), url: "http://127.0.0.1:8082".into(),
+            model_file: "/data/models-basalt/Qwen3.8-FN-NVFP4-DQ6_K.basalt".into(),
+            port: 8082, ctx: 327680, gpu: "gpu0".into(), kv: "int8".into(), thinking: true,
+            resident_gib: 64, ..Instance::default() },
+        Instance { id: "inkling".into(), name: "Inkling 2 Mini NVFP4 · Basalt".into(),
+            engine: "basalt".into(), url: "http://127.0.0.1:8084".into(),
+            model_file: "/data/models-basalt/inkling/Inkling-2-Mini-NVFP4-MX8.basalt".into(),
+            port: 8084, ctx: 131072, gpu: "gpu0".into(), kv: "fp8".into(), thinking: true,
+            ..Instance::default() },
+    ]
+}
+
+fn save_instances(list: &[Instance]) -> Result<()> {
+    std::fs::create_dir_all(instances_path().parent().unwrap())?;
+    std::fs::write(instances_path(), serde_json::to_string_pretty(list)?)?;
+    Ok(())
+}
+
+struct App {
+    instances: Mutex<Vec<Instance>>,
+    children: Mutex<HashMap<String, Child>>,
+    vers: VerCache,
+    jobs: assets::Jobs,
+    speed: Mutex<HashMap<String, Value>>,
+    tune: Mutex<HashMap<String, Value>>,
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap()
+}
+
+async fn health_of(url: &str) -> Value {
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+    match c.get(format!("{}/health", url.trim_end_matches('/'))).send().await {
+        Ok(r) => match r.json::<Value>().await {
+            Ok(v) => v,
+            Err(_) => json!({"status": "ok"}),
+        },
+        Err(_) => json!({"status": "down"}),
+    }
+}
+
+// ---------------------------------------------------------------- handlers
+
+/// 机器事实：GPU 显存、系统内存、当前实例的引擎健康。
+fn facts_json() -> Value {
+    let mut gpu = json!({"name": "", "vram_mib": 0, "used_mib": 0});
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=index,name,memory.total,memory.used", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = txt.lines().next() {
+            let parts: Vec<&str> = line.split(',').map(|x| x.trim()).collect();
+            if parts.len() >= 4 {
+                gpu = json!({"name": parts[1], "vram_mib": parts[2].parse::<u64>().unwrap_or(0),
+                             "used_mib": parts[3].parse::<u64>().unwrap_or(0)});
+            }
+        }
+    }
+    let mut ram_total = 0u64;
+    let mut ram_free = 0u64;
+    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+        for line in txt.lines() {
+            if line.starts_with("MemTotal:") { ram_total = line.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0) / 1048576; }
+            if line.starts_with("MemAvailable:") { ram_free = line.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0) / 1048576; }
+        }
+    }
+    json!({"gpu": gpu, "ram": {"total_gib": ram_total, "free_gib": ram_free},
+           "host": std::env::consts::OS, "arch": std::env::consts::ARCH})
+}
+
+async fn api_engines(State(app): State<Arc<App>>) -> Json<Value> {
+    // 并行拉版本（每个 6 s 超时），别让一个慢仓库把整页拖住
+    let mut tasks = vec![];
+    for e in ENGINES {
+        let vers = app.vers.clone();
+        tasks.push(async move {
+            // 优先用 MoeStrata 安装的 engines/<id>/current/bin/<bin>，其次才是 PATH
+            let managed = install::engines_root().join(e.id).join("current").join("bin").join(e.bin);
+            let path = if managed.is_file() {
+                Some(managed.to_string_lossy().to_string())
+            } else { which(e.bin).await };
+            let ver = match &path { Some(p) => version_of_path(p).await, None => None };
+            let latest = tokio::time::timeout(Duration::from_secs(6), latest_release(e.repo, &vers))
+                .await.ok().unwrap_or(VersionInfo { latest: None, published: None, url: None, checked_at: now() });
+            (e, path, ver, latest)
+        });
+    }
+    let mut out = vec![];
+    for (e, path, ver, latest) in futures_util::future::join_all(tasks).await {
+        out.push(json!({
+            "id": e.id, "name": e.name, "kind": e.kind, "repo": e.repo,
+            "homepage": format!("https://github.com/{}", e.repo),
+            "accel": e.accel, "note": e.note, "metric": e.metric,
+            "installed": path.is_some(), "path": path, "version": ver,
+            "latest": latest.latest, "published": latest.published, "release_url": latest.url,
+            "platforms": e.platforms, "supported": e.platforms.contains(&std::env::consts::OS),
+        }));
+    }
+    Json(json!({"ok": true, "engines": out}))
+}
+
+async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个引擎"}));
+    };
+    let tag = match q.get("tag") {
+        Some(t) if !t.is_empty() => t.clone(),
+        _ => latest_release(def.repo, &app.vers).await.latest.unwrap_or_default(),
+    };
+    if tag.is_empty() { return Json(json!({"ok": false, "say": "拿不到最新版本号"})); }
+    let assets = assets::list(def.repo, &tag).await;
+    let mut by_os: HashMap<String, Vec<&assets::Asset>> = HashMap::new();
+    for a in &assets { by_os.entry(a.os.clone()).or_default().push(a); }
+    let installed_file = std::fs::read_to_string(install::engines_root().join(&id).join("installed.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["file"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    Json(json!({"ok": true, "tag": tag, "repo": def.repo, "count": assets.len(),
+                "os": by_os.keys().cloned().collect::<Vec<_>>(), "assets": assets,
+                "installed_file": installed_file}))
+}
+
+async fn api_engine_source(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个引擎"}));
+    };
+    let base = install::engines_root().join(&id);
+    let dst = base.join("src").to_string_lossy().to_string();
+    if std::path::Path::new(&format!("{dst}/.git")).exists() {
+        return Json(json!({"ok": true, "say": "源码已存在，可直接 git pull", "path": dst}));
+    }
+    let _ = std::fs::create_dir_all(&base);
+    let log = base.join("clone.log").to_string_lossy().to_string();
+    let url = format!("https://github.com/{}.git", def.repo);
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("git clone --depth 1 '{url}' '{dst}' >> '{log}' 2>&1"))
+        .spawn();
+    match out {
+        Ok(_) => Json(json!({"ok": true, "say": "已在后台克隆源码，稍后刷新看结果",
+                              "path": dst, "log": log, "repo": def.repo})),
+        Err(e) => Json(json!({"ok": false, "say": format!("启动 git 失败：{e}")})),
+    }
+}
+
+async fn api_engine_source_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").map(|s| s.as_str()).unwrap_or("");
+    let base = install::engines_root().join(id);
+    let dst = base.join("src").to_string_lossy().to_string();
+    let log = base.join("clone.log").to_string_lossy().to_string();
+    let done = std::path::Path::new(&format!("{dst}/.git")).exists();
+    let tail = std::fs::read_to_string(&log).ok()
+        .map(|t| t.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    Json(json!({"ok": true, "id": id, "cloned": done, "path": dst, "log_tail": tail,
+                "build_hint": "多数引擎：cmake -B build && cmake --build build -j；Python 引擎：pip install -e ."}))
+}
+
+async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let engine = body["engine"].as_str().unwrap_or("").to_string();
+    let name = body["name"].as_str().unwrap_or("").to_string();
+    let url = body["url"].as_str().unwrap_or("").to_string();
+    let update = body["update"].as_bool().unwrap_or(false);
+    if engine.is_empty() || url.is_empty() { return Json(json!({"ok": false, "say": "缺 engine/url"})); }
+    // 引擎包直接落到 engines/<id>/，安装/更新时原地解包替换
+    let dir = install::engines_root().join(&engine);
+    let dst = dir.join(&name);
+    // 已经下过同一个包：不再重复下载；选“更新”就直接解包安装
+    let mut cached = dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > 0).unwrap_or(false);
+    if cached {
+        if let Ok(cli) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
+            if let Ok(r) = cli.head(&url).header("User-Agent", "MoeStrata").send().await {
+                if let Some(len) = r.headers().get("content-length").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok()) {
+                    if let Ok(md) = std::fs::metadata(&dst) { cached = md.len() == len; }
+                }
+            }
+        }
+    }
+    if cached {
+        if update {
+            install::queued(&engine);
+            let (e2, n2) = (engine.clone(), name.clone());
+            tokio::task::spawn_blocking(move || { install::install(&e2, &n2); });
+            return Json(json!({"ok": true, "cached": true, "installing": true,
+                "say": "安装包已存在，开始安装/更新"}));
+        }
+        return Json(json!({"ok": true, "cached": true,
+            "say": "安装包已存在，无需重复下载；需要安装请点「更新」"}));
+    }
+    if update { install::queued(&engine); }
+    let id = assets::start_at(app.jobs.clone(), engine.clone(), name.clone(), url, dir, None).await;
+    if update {
+        let app2 = app.clone();
+        let engine2 = engine.clone();
+        let name2 = name.clone();
+        let job2 = id.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let st = { let m = app2.jobs.lock().await; m.get(&job2).map(|j| j.state.clone()) };
+                match st.as_deref() {
+                    Some("done") => {
+                        let (e3, n3) = (engine2.clone(), name2.clone());
+                        let ok = tokio::task::spawn_blocking(move || install::install(&e3, &n3))
+                            .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
+                        let mut m = app2.jobs.lock().await;
+                        if let Some(j) = m.get_mut(&job2) {
+                            j.say = if ok { "下载并更新完成".to_string() }
+                                    else { "下载完成，更新失败，看安装状态".to_string() };
+                        }
+                        break;
+                    }
+                    Some("failed") | Some("cancelled") | None => break,
+                    _ => {}
+                }
+            }
+        });
+    }
+    Json(json!({"ok": true, "id": id, "update": update}))
+}
+
+
+// ---------------------------------------------------------------- 格式转换
+
+// ---------------------------------------------------------------- 存储
+
+/// 下载完成后自动登记实例（.gguf/.basalt/.ninfer），按类型选引擎
+fn auto_instance_for(name: &str, path: &str) -> Option<Value> {
+    let lower = name.to_lowercase();
+    let engine = if lower.ends_with(".basalt") { "basalt" }
+        else if lower.ends_with(".ninfer") { "ninfer" }
+        else if lower.ends_with(".gguf") { "llamacpp" }
+        else { return None; };
+    if lower.contains("mmproj") || lower.contains("draft") || lower.contains("-mtp") { return None; }
+    let fname = std::path::Path::new(name).file_name()?.to_string_lossy().to_string();
+    let stem = std::path::Path::new(&fname).file_stem()?.to_string_lossy().to_string();
+    if stem.is_empty() { return None; }
+    let id: String = stem.to_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let id = id.trim_matches('-').to_string();
+    if id.is_empty() { return None; }
+    Some(json!({
+        "id": id, "name": stem, "engine": engine,
+        "model_file": path, "port": 0, "gpu": "gpu0",
+        "kv": if engine == "llamacpp" { "int8" } else { "fp8" },
+        "ctx": 32768, "ncmoe": -1, "threads": 12,
+        "note": "下载后自动登记，参数待确认"
+    }))
+}
+
+async fn auto_register_loop(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let done: Vec<(String, String)> = {
+            let m = app.jobs.lock().await;
+            m.values().filter(|j| j.state == "done" && !j.path.is_empty())
+                .map(|j| (j.name.clone(), j.path.clone())).collect()
+        };
+        for (name, path) in done {
+            let mut insts = app.instances.lock().await;
+            if insts.iter().any(|m| serde_json::to_value(m).ok().and_then(|v| v["model_file"].as_str().map(|s| s.to_string())) == Some(path.clone())) { continue; }
+            let Some(mut m) = auto_instance_for(&name, &path) else { continue };
+            let mut id = m["id"].as_str().unwrap_or("model").to_string();
+            let mut n = 2;
+            while insts.iter().any(|x| serde_json::to_value(x).ok().and_then(|v| v["id"].as_str().map(|s| s.to_string())) == Some(id.clone())) {
+                id = format!("{}-{}", m["id"].as_str().unwrap_or("model"), n); n += 1;
+            }
+            let next_port = insts.iter().filter_map(|x| serde_json::to_value(x).ok().and_then(|v| v["port"].as_u64())).max().unwrap_or(8080) + 1;
+            m["id"] = json!(id); m["port"] = json!(next_port);
+            match serde_json::from_value::<Instance>(m) {
+                Ok(inst) => {
+                    let mut list: Vec<Instance> = insts.clone();
+                    list.push(inst.clone());
+                    if let Err(e) = save_instances(&list) { eprintln!("auto-register save: {e}"); }
+                    insts.push(inst);
+                }
+                Err(e) => eprintln!("auto-register parse: {e}"),
+            }
+            eprintln!("[auto] registered instance {} -> {}", id, path);
+        }
+    }
+}
+
+async fn api_storage(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut v = storage::candidates();
+    let insts = app.instances.lock().await;
+    let mut rows = vec![];
+    for m in insts.iter() {
+        let mv = serde_json::to_value(m).unwrap_or(Value::Null);
+        if let Some(f) = mv["model_file"].as_str() {
+            let p = std::path::Path::new(f);
+            let bytes = std::fs::metadata(p).map(|x| x.len()).unwrap_or(0);
+            let mount = storage::mount_of(f);
+            rows.push(json!({"id": mv["id"], "name": mv["name"], "path": f, "bytes": bytes, "mount": mount, "exists": p.exists()}));
+        }
+    }
+    v["instances"] = json!(rows);
+    v["downloads_dir"] = json!(storage::models_dir().join("downloads").display().to_string());
+    Json(v)
+}
+
+async fn api_storage_set(Json(body): Json<Value>) -> Json<Value> {
+    let dir = body["models_dir"].as_str().unwrap_or("").to_string();
+    if let Err(e) = storage::ensure_dir(&dir) { return Json(json!({"ok": false, "say": e})); }
+    let c = storage::Cfg { models_dir: dir.clone() };
+    match storage::save(&c) {
+        Ok(_) => Json(json!({"ok": true, "models_dir": dir, "say": "已切换存储目录"})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+async fn api_storage_move(Json(body): Json<Value>) -> Json<Value> {
+    let src = body["path"].as_str().unwrap_or("").to_string();
+    let dst = body["to"].as_str().unwrap_or("").to_string();
+    if dst.is_empty() { return Json(json!({"ok": false, "say": "缺目标目录"})); }
+    match storage::move_path(&src, &dst) {
+        Ok(p) => Json(json!({"ok": true, "target": p, "say": "已开始迁移（后台）"})),
+        Err(e) => Json(json!({"ok": false, "say": e})),
+    }
+}
+
+async fn api_convert_tools() -> Json<Value> { Json(convert::tools()) }
+
+async fn api_convert(Json(body): Json<Value>) -> Json<Value> {
+    let tool = body["tool"].as_str().unwrap_or("").to_string();
+    let (bin, args, cwd) = match convert::build(&tool, &body) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "say": e})),
+    };
+    let dir = moe_home().join("convert"); let dir = dir.to_string_lossy().to_string();
+    let _ = std::fs::create_dir_all(&dir);
+    let id = format!("{}-{}", tool, (now_ts() as u64));
+    let log = format!("{dir}/{id}.log");
+    let env = if bin.contains("llama-prism") {
+        "LD_LIBRARY_PATH=/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64:/data/opt/llama-prism "
+    } else if bin.contains("llama-cpp-giga") {
+        "LD_LIBRARY_PATH=/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64 "
+    } else { "" };
+    let script = format!("cd '{}' && {}exec {} {} >> '{}' 2>&1",
+        cwd, env, bin, args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "), log);
+    match std::process::Command::new("sh").arg("-c").arg(&script).spawn() {
+        Ok(ch) => Json(json!({"ok": true, "id": id, "pid": ch.id(), "log": log,
+            "say": format!("已开始转换，日志在 {log}")})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+
+fn now_ts() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
+
+async fn api_convert_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").cloned().unwrap_or_default();
+    let log = moe_home().join("convert").join(format!("{id}.log")).to_string_lossy().to_string();
+    let txt = std::fs::read_to_string(&log).unwrap_or_default();
+    let tail: Vec<&str> = txt.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+    Json(json!({"ok": true, "id": id, "bytes": txt.len(), "tail": tail.join("\n")}))
+}
+
+async fn api_dl_settings() -> Json<Value> {
+    let c = assets::load_cfg();
+    Json(json!({"ok": true, "cfg": c}))
+}
+
+async fn api_dl_settings_set(Json(body): Json<Value>) -> Json<Value> {
+    let mut c = assets::load_cfg();
+    if let Some(v) = body["threads"].as_u64() { c.threads = (v as usize).clamp(1, 16); }
+    if let Some(v) = body["chunk_mb"].as_u64() { c.chunk_mb = (v as usize).clamp(1, 64); }
+    if let Some(v) = body["auto"].as_bool() { c.auto = v; }
+    if let Some(v) = body["mirror"].as_str() { c.mirror = v.to_string(); }
+    if let Some(v) = body["proxy"].as_str() { c.proxy = v.to_string(); }
+    if let Some(arr) = body["mirrors"].as_array() {
+        c.mirrors = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+    }
+    match assets::save_cfg(&c) {
+        Ok(_) => Json(json!({"ok": true, "cfg": c, "say": "已保存"})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+async fn api_dl_probe(Json(body): Json<Value>) -> Json<Value> {
+    let url = body["url"].as_str().unwrap_or("");
+    if url.is_empty() {
+        return Json(json!({"ok": false, "say": "缺 url"}));
+    }
+    let list = assets::probe(url).await;
+    Json(json!({"ok": true, "results": list}))
+}
+
+async fn api_download_delete(State(app): State<Arc<App>>, AxPath(id): AxPath<String>,
+                             Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let purge = q.get("purge").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let mut m = app.jobs.lock().await;
+    let out = assets::remove(&mut m, &id, purge);
+    assets::save_jobs(&m);
+    Json(out)
+}
+
+async fn api_open_path(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let p = q.get("path").cloned().unwrap_or_default();
+    if p.is_empty() || !p.starts_with("/data/") { return Json(json!({"ok": false, "say": "只允许打开 /data 下的目录"})); }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&p).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(&p).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
+    Json(json!({"ok": true}))
+}
+
+async fn api_download_pause(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let mut m = app.jobs.lock().await;
+    if let Some(j) = m.get_mut(&id) {
+        if j.state == "running" { j.state = "paused".into(); j.say = "已暂停（可继续）".into(); j.speed_bps = 0.0; return Json(json!({"ok": true})); }
+    }
+    Json(json!({"ok": false, "say": "任务不在运行"}))
+}
+
+async fn api_download_resume(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let job = { let m = app.jobs.lock().await; m.get(&id).cloned() };
+    let Some(j) = job else { return Json(json!({"ok": false, "say": "没有这个任务"})); };
+    if j.state != "paused" { return Json(json!({"ok": false, "say": "任务没在暂停"})); }
+    if !j.live {
+        // 服务重启后记录还在、工作线程没了：按原 URL/目标目录重新拉起（.part 会续传）
+        let mut url = j.url.clone();
+        // HF 直连慢：续传时优先换成魔搭同名仓库（同一文件、国内更快）
+        if j.engine == "models" {
+            let orig = url.clone();
+            if let Some(rest) = orig.strip_prefix("https://huggingface.co/") {
+                if let Some((repo, tail)) = rest.split_once("/resolve/") {
+                    if let Some((_rev, file)) = tail.split_once('/') {
+                        if let Ok(cli) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
+                            let mut switched = false;
+                            for rev in ["main", "master"] {
+                                let cand = format!("https://modelscope.cn/models/{repo}/resolve/{rev}/{file}");
+                                if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
+                                    if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                                        url = cand; switched = true; break;
+                                    }
+                                }
+                            }
+                            if !switched {
+                                let cand = format!("https://hf-mirror.com/{repo}/resolve/main/{file}");
+                                if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
+                                    if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                                        url = cand;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rel = if j.rel.is_empty() { j.name.clone() } else { j.rel.clone() };
+        let dest = if !j.dest.is_empty() {
+            PathBuf::from(&j.dest)
+        } else {
+            std::path::Path::new(&j.path).parent().map(|p| p.to_path_buf())
+                .unwrap_or_else(|| assets::engine_dir().join(&j.engine))
+        };
+        assets::start_at(app.jobs.clone(), j.engine.clone(), rel, url, dest, Some(j.name.clone())).await;
+        return Json(json!({"ok": true, "say": "已重新开始（断点续传）"}));
+    }
+    let mut m = app.jobs.lock().await;
+    if let Some(j) = m.get_mut(&id) { j.state = "running".into(); j.say = "继续下载".into(); }
+    Json(json!({"ok": true}))
+}
+
+async fn api_download_cancel(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let mut m = app.jobs.lock().await;
+    if let Some(j) = m.get_mut(&id) {
+        j.state = "cancelled".into();
+        j.say = "已取消".into();
+        Json(json!({"ok": true, "say": "已取消"}))
+    } else { Json(json!({"ok": false, "say": "没有这个任务"})) }
+}
+
+async fn api_downloads(State(app): State<Arc<App>>) -> Json<Value> {
+    let map = app.jobs.lock().await;
+    Json(assets::view(&map))
+}
+
+
+// ---------------------------------------------------------------- advisor / cloud
+#[derive(Clone, Serialize, Deserialize)]
+struct CloudCfg {
+    id: String,
+    name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    #[serde(default)] enabled: bool,
+    #[serde(default = "d_timeout")] timeout_s: u64,
+    #[serde(default = "d_maxtok")] max_tokens: u32,
+    #[serde(default)] temperature: f32,
+    #[serde(default)] headers: String,
+    #[serde(default)] proxy: String,
+    #[serde(default)] vendor: String,
+    /// 每个模型的能力配置：{model_id: {modalities, ctx, max_tokens, reasoning, efforts:[...]}}
+    #[serde(default)] models: std::collections::BTreeMap<String, Value>,
+}
+
+fn d_timeout() -> u64 { 120 }
+fn d_maxtok() -> u32 { 4096 }
+
+fn cloud_path() -> PathBuf { paths::home().join("config/cloud.json") }
+
+fn load_cloud() -> Vec<CloudCfg> {
+    let mut list: Vec<CloudCfg> = std::fs::read_to_string(cloud_path()).ok()
+        .and_then(|s| serde_json::from_str::<Vec<CloudCfg>>(&s).ok())
+        .unwrap_or_default();
+    for c in list.iter_mut() {
+        if c.timeout_s == 0 { c.timeout_s = 120; }
+        if c.max_tokens == 0 { c.max_tokens = 4096; }
+    }
+    list
+}
+
+
+fn vendors() -> Vec<Value> {
+    vec![
+        json!({"id":"deepseek","name":"DeepSeek 深度求索","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat","note":"官方 OpenAI 兼容；reasoner 支持思考"}),
+        json!({"id":"dashscope","name":"阿里云百炼 / 通义千问","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","model":"qwen-plus","note":"兼容模式；qwen-max / qwen-vl 系列"}),
+        json!({"id":"moonshot","name":"Moonshot Kimi","base_url":"https://api.moonshot.cn/v1","model":"moonshot-v1-8k","note":"长上下文；kimi-k2 系列"}),
+        json!({"id":"zhipu","name":"智谱 GLM","base_url":"https://open.bigmodel.cn/api/paas/v4","model":"glm-4-plus","note":"GLM-4 / GLM-Z1"}),
+        json!({"id":"volcengine","name":"火山方舟（豆包）","base_url":"https://ark.cn-beijing.volces.com/api/v3","model":"doubao-1.5-pro-32k","note":"需填推理接入点 ID 作为模型名"}),
+        json!({"id":"hunyuan","name":"腾讯混元","base_url":"https://api.hunyuan.cloud.tencent.com/v1","model":"hunyuan-turbos-latest","note":"OpenAI 兼容"}),
+        json!({"id":"baidu","name":"百度千帆","base_url":"https://qianfan.baidubce.com/v2","model":"ernie-4.5-8k-preview","note":"v2 兼容接口"}),
+        json!({"id":"siliconflow","name":"硅基流动 SiliconFlow","base_url":"https://api.siliconflow.cn/v1","model":"Qwen/Qwen2.5-72B-Instruct","note":"聚合多家开源模型，含免费额度"}),
+        json!({"id":"openrouter","name":"OpenRouter","base_url":"https://openrouter.ai/api/v1","model":"openai/gpt-4o-mini","note":"聚合 200+ 模型；可加 HTTP-Referer 头"}),
+        json!({"id":"openai","name":"OpenAI","base_url":"https://api.openai.com/v1","model":"gpt-4o-mini","note":"官方"}),
+        json!({"id":"anthropic","name":"Anthropic Claude","base_url":"https://api.anthropic.com/v1","model":"claude-sonnet-4","note":"官方原生不是 OpenAI 格式；需代理或网关转换"}),
+        json!({"id":"groq","name":"Groq","base_url":"https://api.groq.com/openai/v1","model":"llama-3.3-70b-versatile","note":"低延迟推理"}),
+        json!({"id":"together","name":"Together AI","base_url":"https://api.together.xyz/v1","model":"meta-llama/Llama-3.3-70B-Instruct-Turbo","note":"开源模型托管"}),
+        json!({"id":"ollama","name":"本机 Ollama","base_url":"http://127.0.0.1:11434/v1","model":"qwen2.5:7b","note":"本机，无需 Key"}),
+        json!({"id":"lmstudio","name":"本机 LM Studio","base_url":"http://127.0.0.1:1234/v1","model":"local-model","note":"本机，无需 Key"}),
+        json!({"id":"custom","name":"自定义","base_url":"","model":"","note":"自己填 Base URL"}),
+    ]
+}
+
+fn vendor_default(vid: &str) -> Option<Value> { vendors().into_iter().find(|v| v["id"].as_str()==Some(vid)) }
+
+async fn api_cloud_vendors() -> Json<Value> { Json(json!({"ok": true, "vendors": vendors()})) }
+
+async fn api_cloud_list() -> Json<Value> {
+    let mut list = load_cloud();
+    for c in list.iter_mut() { if !c.api_key.is_empty() { c.api_key = "***".into(); } }
+    Json(json!({"ok": true, "providers": list}))
+}
+
+async fn api_cloud_save(Json(mut body): Json<CloudCfg>) -> Json<Value> {
+    if let Some(v) = vendor_default(&body.vendor) {
+        if body.base_url.trim().is_empty() {
+            body.base_url = v["base_url"].as_str().unwrap_or("").to_string();
+        }
+        if body.id.trim().is_empty() {
+            body.id = v["id"].as_str().unwrap_or("").to_string();
+        }
+        if body.name.trim().is_empty() {
+            body.name = v["name"].as_str().unwrap_or("").to_string();
+        }
+    }
+    if body.id.is_empty() || body.base_url.is_empty() || body.model.is_empty() {
+        return Json(json!({"ok": false, "say": "厂商 / ID / 模型 至少要填"}));
+    }
+    let mut list = load_cloud();
+    if body.api_key == "***" {
+        if let Some(old) = list.iter().find(|c| c.id == body.id) { body.api_key = old.api_key.clone(); }
+    }
+    if let Some(pos) = list.iter().position(|c| c.id == body.id) { list[pos] = body.clone(); }
+    else { list.push(body.clone()); }
+    let _ = std::fs::create_dir_all(cloud_path().parent().unwrap());
+    let res = std::fs::write(cloud_path(), serde_json::to_string_pretty(&list).unwrap_or_default());
+    Json(json!({"ok": res.is_ok()}))
+}
+
+async fn api_cloud_delete(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("");
+    let mut list = load_cloud();
+    list.retain(|c| c.id != id);
+    let _ = std::fs::write(cloud_path(), serde_json::to_string_pretty(&list).unwrap_or_default());
+    Json(json!({"ok": true}))
+}
+
+
+fn cloud_client(c: &CloudCfg) -> reqwest::Client {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(c.timeout_s.max(5)));
+    if !c.proxy.trim().is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(c.proxy.trim()) { b = b.proxy(p); }
+    }
+    b.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn cloud_auth(c: &CloudCfg) -> (String, Vec<(String, String)>) {
+    let base = c.base_url.trim_end_matches('/').to_string();
+    let mut h = vec![];
+    if !c.api_key.is_empty() {
+        h.push(("Authorization".to_string(), format!("Bearer {}", c.api_key)));
+    }
+    for line in c.headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            h.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    (base, h)
+}
+
+/// 拉取远端 /models
+async fn api_cloud_models(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("");
+    let list = load_cloud();
+    let mut c = if let Some(x) = list.iter().find(|x| x.id == id) { x.clone() } else {
+        CloudCfg { id: id.into(), name: id.into(),
+            base_url: body["base_url"].as_str().unwrap_or("").into(),
+            api_key: body["api_key"].as_str().unwrap_or("").into(),
+            model: String::new(), enabled: true, timeout_s: 20, max_tokens: 4096,
+            temperature: 0.0, headers: String::new(), proxy: String::new(),
+            vendor: String::new(), models: Default::default() }
+    };
+    if c.api_key == "***" { if let Some(old) = list.iter().find(|x| x.id == c.id) { c.api_key = old.api_key.clone(); } }
+    let (base, headers) = cloud_auth(&c);
+    if base.is_empty() { return Json(json!({"ok": false, "say": "没有 Base URL"})); }
+    let mut rb = cloud_client(&c).get(format!("{base}/models"));
+    for (k, v) in headers { rb = rb.header(k, v); }
+    match rb.send().await {
+        Ok(r) => {
+            let st = r.status();
+            let text = r.text().await.unwrap_or_default();
+            if !st.is_success() { return Json(json!({"ok": false, "say": format!("HTTP {st}: {}", text.chars().take(200).collect::<String>())})); }
+            let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+            let ids: Vec<String> = v["data"].as_array().map(|a| a.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+            Json(json!({"ok": true, "models": ids, "count": ids.len()}))
+        }
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+/// 测试连接：发一条 8 token 的小请求
+async fn api_cloud_test(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("");
+    let list = load_cloud();
+    let Some(mut c) = list.iter().find(|x| x.id == id).cloned() else {
+        return Json(json!({"ok": false, "say": "没有这个 provider"}));
+    };
+    if let Some(m) = body["model"].as_str() { if !m.is_empty() { c.model = m.to_string(); } }
+    let (base, headers) = cloud_auth(&c);
+    let t0 = std::time::Instant::now();
+    let payload = json!({"model": c.model, "messages":[{"role":"user","content":"ping"}], "max_tokens": 8, "stream": false});
+    let mut rb = cloud_client(&c).post(format!("{base}/chat/completions")).json(&payload);
+    for (k, v) in headers { rb = rb.header(k, v); }
+    match rb.send().await {
+        Ok(r) => {
+            let st = r.status(); let text = r.text().await.unwrap_or_default();
+            let ms = t0.elapsed().as_millis();
+            if !st.is_success() { return Json(json!({"ok": false, "ms": ms, "say": format!("HTTP {st}: {}", text.chars().take(300).collect::<String>())})); }
+            let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+            let reply = v["choices"][0]["message"]["content"].as_str().unwrap_or("").chars().take(60).collect::<String>();
+            Json(json!({"ok": true, "ms": ms, "model": v["model"].clone(), "reply": reply}))
+        }
+        Err(e) => Json(json!({"ok": false, "ms": t0.elapsed().as_millis(), "say": e.to_string()})),
+    }
+}
+
+
+/// 按模型名猜能力：上下文 / 最大输出 / 输入类型 / 思考档
+fn guess_profile(model: &str) -> Value {
+    let m = model.to_lowercase();
+    let has = |k: &str| m.contains(k);
+    let (ctx, max_tokens, modalities, reasoning, efforts): (u64, u64, &str, bool, Vec<&str>) = if has("deepseek-reasoner") || has("deepseek-r1") {
+        (65536, 8192, "text", true, vec!["low","medium","high"])
+    } else if has("deepseek") {
+        (65536, 8192, "text", false, vec![])
+    } else if has("claude") {
+        (200000, 8192, "text_image", false, vec![])
+    } else if has("gemini") {
+        (1048576, 8192, "text_image", false, vec![])
+    } else if has("gpt-4o") || has("gpt-4.1") || has("gpt-5") {
+        (128000, 16384, "text_image", has("o1")||has("o3")||has("o4")||has("gpt-5"), vec!["low","medium","high"])
+    } else if has("o1") || has("o3") || has("o4") {
+        (200000, 16384, "text", true, vec!["low","medium","high"])
+    } else if has("qwen") && (has("vl") || has("omni") || has("vision")) {
+        (131072, 8192, "text_image", false, vec![])
+    } else if has("qwen") {
+        (131072, 8192, "text", has("qwq")||has("thinking"), vec!["low","medium","high"])
+    } else if has("glm") {
+        (131072, 8192, "text", has("z1")||has("reason"), vec!["low","medium","high"])
+    } else if has("kimi") || has("moonshot") {
+        (262144, 8192, "text", has("thinking")||has("k2"), vec!["low","medium","high"])
+    } else if has("llama") && (has("vision") || has("-vl")) {
+        (131072, 4096, "text_image", false, vec![])
+    } else if has("llama") {
+        (131072, 4096, "text", false, vec![])
+    } else if has("mistral") || has("mixtral") {
+        (131072, 8192, "text", false, vec![])
+    } else if has("vl") || has("vision") || has("omni") || has("multimodal") {
+        (131072, 8192, "text_image", false, vec![])
+    } else if has("reason") || has("thinking") || has("-r1") {
+        (65536, 8192, "text", true, vec!["low","medium","high"])
+    } else {
+        (32768, 4096, "text", false, vec![])
+    };
+    json!({
+        "model": model, "ctx": ctx, "max_tokens": max_tokens,
+        "modalities": modalities, "reasoning": reasoning,
+        "efforts": if reasoning { json!(efforts) } else { json!([]) },
+        "effort": if reasoning { "medium" } else { "" },
+        "source": "内置预设（按模型名匹配，可改）"
+    })
+}
+
+async fn api_cloud_guess(Json(body): Json<Value>) -> Json<Value> {
+    let m = body["model"].as_str().unwrap_or("");
+    if m.is_empty() { return Json(json!({"ok": false, "say": "先填模型名"})); }
+    Json(json!({"ok": true, "profile": guess_profile(m)}))
+}
+
+/// 本地实例参数预设：按引擎/文件大小/显存估
+fn guess_instance(size_gb: Option<f64>, vram_gb: f64, free_gb: f64) -> Value {
+    let (ctx, ncmoe, gpu) = match size_gb {
+        Some(s) if s <= 8.0 => (32768, -1, "gpu0"),
+        Some(s) if s <= 16.0 => (32768, -1, "gpu0"),
+        Some(s) if s <= 40.0 => (32768, 12, "gpu0"),
+        Some(s) if s <= 90.0 => (16384, 20, "gpu0"),
+        _ => (16384, 24, "gpu0"),
+    };
+    let kv = if vram_gb >= 20.0 { "int8" } else { "q8_0" };
+    json!({
+        "ctx": ctx, "ncmoe": ncmoe, "gpu": gpu, "kv": kv,
+        "threads": std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(8).min(12),
+        "free_gb": free_gb,
+        "note": "按权重大小与显存估算；点「一键优化」可在实测后调整"
+    })
+}
+
+async fn api_instance_guess(Json(body): Json<Value>) -> Json<Value> {
+    let f = body["model_file"].as_str().unwrap_or("");
+    let size = std::fs::metadata(f).ok().map(|m| m.len() as f64 / 1e9);
+    let vram = system::gpu_vram_gb();
+    let free = system::free_vram_gb();
+    Json(json!({"ok": true, "profile": guess_instance(size, vram, free), "size_gb": size}))
+}
+
+
+/// 记忆表所在仓库：Engram（DeepSeek/Hy4）或 PLE（Qwen3.5/3.8）
+fn engram_repos(model: &str) -> Vec<&'static str> {
+    if model.contains("hy4") {
+        vec!["tencent/Hy4-flash", "jesdga/Hy4-flash-Basalt"]
+    } else if model.contains("qwen3.8") || model.contains("qwen35") || model.contains("qwen3.5") {
+        if model.contains("27b") {
+            vec!["AxonZeta/Qwen3.8-27B-AZ-Focus-INT4", "AxonZeta/Qwen3.8-Flash-Next-AZ-Focus-INT4"]
+        } else {
+            vec!["AxonZeta/Qwen3.8-Flash-Next-AZ-Focus-INT4", "AxonZeta/Qwen3.8-27B-AZ-Focus-INT4"]
+        }
+    } else {
+        vec!["deepseek-ai/DeepSeek-V4.1-Flash", "nvidia/DeepSeek-V4.1-Flash-1017-NVFP4", "jesdga/DeepSeek-V4.1-Flash-Basalt"]
+    }
+}
+
+/// 读 HF 仓库文件列表：先 hf-mirror（国内），再 HF 直连，最后按下载设置走代理
+async fn hf_model_json(repo: &str) -> Option<Value> {
+    let urls = [
+        format!("https://hf-mirror.com/api/models/{repo}?blobs=true"),
+        format!("https://huggingface.co/api/models/{repo}?blobs=true"),
+    ];
+    for url in urls.iter() {
+        if let Ok(r) = client().get(url).header("User-Agent", "MoeStrata").send().await {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>().await { return Some(v); }
+            }
+        }
+    }
+    let cfg = assets::load_cfg();
+    if !cfg.proxy.is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) {
+            if let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(25)).proxy(p).build() {
+                let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
+                if let Ok(r) = c.get(&url).header("User-Agent", "MoeStrata").send().await {
+                    if r.status().is_success() { if let Ok(v) = r.json::<Value>().await { return Some(v); } }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 找可独立下载的记忆表文件：Engram 文件名带 engram，Qwen 的 PLE 在 ple-table/ 下
+async fn engram_find_hits(model_file: &str) -> Vec<Value> {
+    let model = model_file.to_lowercase();
+    let is_qwen = model.contains("qwen3.8") || model.contains("qwen3.5") || model.contains("qwen35");
+    let mut hits = vec![];
+    for repo in engram_repos(&model) {
+        let Some(v) = hf_model_json(repo).await else { continue };
+        for s in v["siblings"].as_array().cloned().unwrap_or_default() {
+            let f = s["rfilename"].as_str().unwrap_or("");
+            let fl = f.to_lowercase();
+            let want = if is_qwen {
+                fl.starts_with("ple-table/") && fl.ends_with(".safetensors")
+            } else {
+                fl.contains("engram") && (fl.ends_with(".safetensors") || fl.ends_with(".bin")
+                    || fl.ends_with(".gguf") || fl.ends_with(".pt"))
+            };
+            if !want { continue; }
+            let size = s["size"].as_u64().or_else(|| s["lfs"]["size"].as_u64()).unwrap_or(0);
+            hits.push(json!({"repo": repo, "file": f, "size": size,
+                "url": format!("https://huggingface.co/{repo}/resolve/main/{f}")}));
+        }
+        if !hits.is_empty() { break; }
+    }
+    hits
+}
+
+/// 搜索 Engram/PLE 记忆表：返回可下载的独立文件（国内镜像可达时直接给镜像地址）
+async fn api_engram_find(Json(body): Json<Value>) -> Json<Value> {
+    let model_file = body["model_file"].as_str().unwrap_or("");
+    let hits = engram_find_hits(model_file).await;
+    let bytes: u64 = hits.iter().map(|h| h["size"].as_u64().unwrap_or(0)).sum();
+    Json(json!({"ok": true, "hits": hits, "count": hits.len(), "bytes": bytes,
+        "note": if hits.is_empty() { "没有找到可独立下载的 Engram/PLE 文件；需要官方 checkpoint 整套转换" } else { "" }}))
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1 << 30 { format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64) }
+    else { format!("{:.0} MiB", n as f64 / 1048576.0) }
+}
+
+/// 写一条调优日志（可顺带更新当前阶段）
+async fn tune_ev(app: &Arc<App>, key: &str, current: Option<String>, msg: String) {
+    let mut m = app.tune.lock().await;
+    let mut base = m.get(key).cloned().unwrap_or(json!({"log":[]}));
+    if let Some(c) = current {
+        if let Some(o) = base.as_object_mut() { o.insert("current".into(), json!(c)); }
+    }
+    if let Some(arr) = base["log"].as_array_mut() {
+        arr.push(json!({"t": unix_secs(), "msg": msg}));
+    }
+    m.insert(key.to_string(), base);
+}
+
+/// 单个记忆表文件的源：魔搭 → hf-mirror → HF 直连，都不可达再按下载设置走代理
+async fn pick_mem_source(repo: &str, file: &str) -> Option<(String, String, u64)> {
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().ok()?;
+    let f = urlencoding(file);
+    let cands: Vec<(String, String)> = vec![
+        ("modelscope".into(), format!("https://www.modelscope.cn/models/{repo}/resolve/master/{f}")),
+        ("hf-mirror".into(), format!("https://hf-mirror.com/{repo}/resolve/main/{f}")),
+        ("huggingface".into(), format!("https://huggingface.co/{repo}/resolve/main/{f}")),
+    ];
+    for (name, url) in cands {
+        let Ok(r) = cli.head(&url).header("User-Agent", "MoeStrata").send().await else { continue };
+        if !r.status().is_success() { continue; }
+        let len = r.headers().get("content-length").and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+        if len == 0 || ct.contains("text/html") || ct.contains("application/json") { continue; }
+        return Some((name, url, len));
+    }
+    let cfg = assets::load_cfg();
+    if !cfg.proxy.is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) {
+            if let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(15)).proxy(p).build() {
+                let url = format!("https://huggingface.co/{repo}/resolve/main/{f}");
+                if let Ok(r) = c.head(&url).header("User-Agent", "MoeStrata").send().await {
+                    if r.status().is_success() {
+                        let len = r.headers().get("content-length").and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                        let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+                        if len > 0 && !ct.contains("text/html") && !ct.contains("application/json") {
+                            return Some(("proxy-hf".into(), url, len));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mem_url_for(src: &str, repo: &str, file: &str) -> String {
+    let f = urlencoding(file);
+    match src {
+        "modelscope" => format!("https://www.modelscope.cn/models/{repo}/resolve/master/{f}"),
+        "hf-mirror" => format!("https://hf-mirror.com/{repo}/resolve/main/{f}"),
+        _ => format!("https://huggingface.co/{repo}/resolve/main/{f}"),
+    }
+}
+
+/// 把分片逐片提交到统一下载队列（「下载」页可见、可暂停/取消），落盘到 dest_root
+async fn run_mem_shards(app: &Arc<App>, key: &str, table_id: &str, label: &str, repo: &str,
+    files: &[(String, u64)], dest_root: &std::path::Path) -> (usize, u64) {
+    let n = files.len() as u64;
+    let total_bytes: u64 = files.iter().map(|(_, s)| *s).sum();
+    tune_set(app, key, json!({"done": 0, "total": n, "bytes": 0, "bytes_total": total_bytes,
+        "dir": dest_root.display().to_string()})).await;
+    let mut src: Option<String> = None;
+    let (mut done, mut sum) = (0u64, 0u64);
+    for (i, (file, size)) in files.iter().enumerate() {
+        let rel = format!("{table_id}/{file}");
+        let dst = dest_root.join(&rel);
+        if let Ok(md) = std::fs::metadata(&dst) {
+            if md.len() > 0 && (*size == 0 || md.len() == *size) {
+                done += 1; sum += md.len();
+                tune_set(app, key, json!({"done": done, "bytes": sum})).await;
+                continue;
+            }
+        }
+        if src.is_none() { src = pick_mem_source(repo, file).await.map(|(name, _, _)| name); }
+        let Some(src_name) = src.clone() else {
+            tune_ev(app, key, None, format!("✕ 找不到下载源：{}", file)).await;
+            done += 1;
+            tune_set(app, key, json!({"done": done})).await;
+            continue;
+        };
+        let url = mem_url_for(&src_name, repo, file);
+        tune_ev(app, key, Some(format!("下载记忆表 {}/{}", i + 1, n)),
+            format!("[{}/{}] {}（源：{}）", i + 1, n, file, src_name)).await;
+        let id = assets::start_at(app.jobs.clone(), "engram".into(), rel, url,
+            dest_root.to_path_buf(), Some(format!("{} · {}", label, file))).await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let st = {
+                let m = app.jobs.lock().await;
+                m.get(&id).map(|j| (j.state.clone(), j.done, j.total))
+            };
+            let Some((state, jdone, jtotal)) = st else {
+                done += 1; break;
+            };
+            tune_set(app, key, json!({"bytes": sum + jdone, "bytes_total": total_bytes.max(jtotal)})).await;
+            if matches!(state.as_str(), "done" | "failed" | "cancelled") {
+                if state == "done" { sum += if *size > 0 { *size } else { jdone }; }
+                else { tune_ev(app, key, None, format!("✕ {}：{}", file, state)).await; }
+                done += 1;
+                tune_set(app, key, json!({"done": done, "bytes": sum})).await;
+                break;
+            }
+        }
+    }
+    (done as usize, sum)
+}
+
+/// 深度调优前确保 Engram/PLE 记忆表就位：已内置则跳过，缺失则提交到下载队列并等完成
+async fn setup_memory_table(app: &Arc<App>, id: &str, inst: &Instance) {
+    let info = tuner::engram_info(&inst.model_file, &inst.engine);
+    let kind = match info["kind"].as_str().unwrap_or("engram") {
+        "ple" => "PLE", "engram+ple" => "Engram/PLE", _ => "Engram",
+    };
+    if info["present"].as_bool() == Some(true) {
+        tune_ev(app, id, None, format!("记忆表已内置（{}），无需下载", kind)).await;
+        return;
+    }
+    if info["supported"].as_bool() != Some(true) {
+        tune_ev(app, id, None, format!("记忆表不可用：{}", info["reason"].as_str().unwrap_or("该模型不支持"))).await;
+        return;
+    }
+    tune_ev(app, id, Some("下载记忆表".into()),
+        format!("开始下载 {} 记忆表（魔搭/hf-mirror 优先，均不可达再走代理）", kind)).await;
+    let hits = engram_find_hits(&inst.model_file).await;
+    if hits.is_empty() {
+        tune_ev(app, id, None, "没找到可下载的记忆表文件；需要官方 checkpoint 重建".into()).await;
+        return;
+    }
+    let repo = hits[0]["repo"].as_str().unwrap_or("").to_string();
+    let files: Vec<(String, u64)> = hits.iter().map(|h| (
+        h["file"].as_str().unwrap_or("").to_string(), h["size"].as_u64().unwrap_or(0)
+    )).filter(|(f, _)| !f.is_empty()).collect();
+    let total: u64 = files.iter().map(|(_, s)| *s).sum();
+    let dir = std::path::Path::new(&inst.model_file).parent()
+        .unwrap_or(std::path::Path::new("/data")).join("engram-dl");
+    tune_ev(app, id, Some("下载记忆表".into()),
+        format!("找到 {} 个分片（{}），存到 {}", files.len(), fmt_bytes(total), dir.display())).await;
+    let table_id = format!("{}-memory", inst.id);
+    let (ok, got) = run_mem_shards(app, id, &table_id, kind, &repo, &files, &dir).await;
+    tune_ev(app, id, Some("下载完成".into()),
+        format!("记忆表分片就绪：{}/{}，{}，位于 {}", ok, files.len(), fmt_bytes(got), dir.display())).await;
+}
+
+/// 合并写入调优/下载状态（按 key）
+async fn tune_set(app: &Arc<App>, key: &str, patch: Value) {
+    let mut m = app.tune.lock().await;
+    let mut base = m.get(key).cloned().unwrap_or(json!({"log":[]}));
+    if let (Some(b), Some(p)) = (base.as_object_mut(), patch.as_object()) {
+        for (k, v) in p { b.insert(k.clone(), v.clone()); }
+    }
+    m.insert(key.to_string(), base);
+}
+
+/// 独立下载缺失的 Engram/PLE 记忆表（提交到下载队列，进度同步到弹层）
+async fn run_mem_download(app: Arc<App>, key: String, inst: Instance) {
+    let info = tuner::engram_info(&inst.model_file, &inst.engine);
+    let kind = match info["kind"].as_str().unwrap_or("engram") {
+        "ple" => "PLE", "engram+ple" => "Engram/PLE", _ => "Engram",
+    };
+    let hits = engram_find_hits(&inst.model_file).await;
+    if hits.is_empty() {
+        tune_ev(&app, &key, Some("失败".into()), "没找到可下载的记忆表文件；需要官方 checkpoint 重建".into()).await;
+        tune_set(&app, &key, json!({"phase":"failed","say":"没有可独立下载的记忆表文件"})).await;
+        return;
+    }
+    let repo = hits[0]["repo"].as_str().unwrap_or("").to_string();
+    let files: Vec<(String, u64)> = hits.iter().map(|h| (
+        h["file"].as_str().unwrap_or("").to_string(), h["size"].as_u64().unwrap_or(0)
+    )).filter(|(f, _)| !f.is_empty()).collect();
+    let total_bytes: u64 = files.iter().map(|(_, s)| *s).sum();
+    let dir = std::path::Path::new(&inst.model_file).parent()
+        .unwrap_or(std::path::Path::new("/data")).join("engram-dl");
+    let table_id = format!("{}-memory", inst.id);
+    tune_set(&app, &key, json!({"total": files.len(), "bytes_total": total_bytes, "dir": dir.display().to_string()})).await;
+    tune_ev(&app, &key, Some("下载记忆表".into()),
+        format!("找到 {} 个 {} 分片（{}），存到 {}", files.len(), kind, fmt_bytes(total_bytes), dir.display())).await;
+    let (ok, got) = run_mem_shards(&app, &key, &table_id, kind, &repo, &files, &dir).await;
+    let say = format!("记忆表分片就绪：{}/{}，{}，位于 {}", ok, files.len(), fmt_bytes(got), dir.display());
+    tune_ev(&app, &key, Some("完成".into()), say.clone()).await;
+    tune_set(&app, &key, json!({"phase":"done","say":say})).await;
+}
+
+/// 立即下载缺失的记忆表（不等调优）
+async fn api_engram_fetch(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let Some(inst) = app.instances.lock().await.iter().find(|x| x.id == id).cloned() else {
+        return Json(json!({"ok":false,"say":"没有这个实例"}));
+    };
+    let info = tuner::engram_info(&inst.model_file, &inst.engine);
+    if info["present"].as_bool() == Some(true) {
+        return Json(json!({"ok":true,"already":true,"say":"记忆表已内置"}));
+    }
+    if info["supported"].as_bool() != Some(true) {
+        return Json(json!({"ok":false,"say": info["reason"].as_str().unwrap_or("该模型不支持")}));
+    }
+    let key = format!("engram-dl:{id}");
+    {
+        let mut m = app.tune.lock().await;
+        if m.get(&key).and_then(|v| v["phase"].as_str()) == Some("running") {
+            return Json(json!({"ok":true,"already":true}));
+        }
+        m.insert(key.clone(), json!({"phase":"running","done":0,"total":0,"bytes":0,"bytes_total":0,
+            "current":"准备中","started":unix_secs(),"log":[]}));
+    }
+    let app2 = app.clone();
+    let key2 = key.clone();
+    let inst2 = inst.clone();
+    tokio::spawn(async move { run_mem_download(app2, key2, inst2).await; });
+    Json(json!({"ok":true,"started":true}))
+}
+
+async fn api_engram_fetch_status(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let key = format!("engram-dl:{}", q.get("id").cloned().unwrap_or_default());
+    Json(app.tune.lock().await.get(&key).cloned().unwrap_or(json!({"phase":"idle"})))
+}
+
+
+
+/// 用官方 checkpoint 重建带 Engram 的 .basalt（后台任务）
+async fn api_engram_repack(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let checkpoint = body["checkpoint"].as_str().unwrap_or("").trim().to_string();
+    let out = body["out"].as_str().unwrap_or("").trim().to_string();
+    if checkpoint.is_empty() { return Json(json!({"ok":false,"say":"请填写 checkpoint 目录"})); }
+    if !std::path::Path::new(&checkpoint).is_dir() { return Json(json!({"ok":false,"say":"目录不存在"})); }
+    let Some(inst) = app.instances.lock().await.iter().find(|x| x.id == id).cloned() else {
+        return Json(json!({"ok":false,"say":"没有这个实例"}));
+    };
+    let lname = inst.model_file.to_lowercase();
+    let is_qwen = lname.contains("qwen3.8") || lname.contains("qwen35") || lname.contains("qwen3.5");
+    let pdir = std::path::Path::new(&checkpoint);
+    let table_dir = pdir.join("ple-table").is_dir()
+        || pdir.file_name().map(|n| n == "ple-table").unwrap_or(false)
+        || checkpoint.contains("engram-dl");
+    let attach = is_qwen && table_dir;
+    if attach {
+        let info = tuner::engram_info(&inst.model_file, &inst.engine);
+        if info["present"].as_bool() == Some(true) {
+            return Json(json!({"ok":false,"say":"这个包已经内置 PLE，不需要合并"}));
+        }
+    }
+    let out = if attach {
+        inst.model_file.clone()
+    } else if out.is_empty() {
+        inst.model_file.trim_end_matches(".basalt").to_string() + "-engram.basalt"
+    } else { out };
+    let script = if attach { moe_home().join("tools/ple_attach.py").to_string_lossy().to_string() }
+                 else { "/data/apps/basalt/tools/convert/convert.py".to_string() };
+    if !std::path::Path::new(&script).exists() { return Json(json!({"ok":false,"say":"找不到转换脚本"})); }
+    if attach {
+        // 原地追加段：先停实例，避免改到正在读的文件
+        let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    let key = format!("engram:{id}");
+    {
+        let mut m = app.tune.lock().await;
+        m.insert(key.clone(), json!({"phase":"running","done":0,"total":0,"started":unix_secs(),"log":[]}));
+    }
+    let app2 = app.clone(); let key2 = key.clone(); let out2 = out.clone();
+    let mut args = vec!["python3".to_string(), script.to_string()];
+    if attach {
+        args.push("--pack".into()); args.push(inst.model_file.clone());
+        args.push("--dir".into()); args.push(checkpoint.clone());
+        args.push("--undo-dir".into());
+        args.push(paths::home().join("tuning").join(format!("ple-undo-{id}-{}", chrono_now())).to_string_lossy().to_string());
+        args.push("--workers".into()); args.push("8".into());
+    } else {
+        if !is_qwen { // DeepSeek/Hy4：从现有包借其余 section
+            args.push("--sections-from".into()); args.push(inst.model_file.clone());
+        }
+        args.push("--checkpoint".into()); args.push(checkpoint.clone());
+        if !is_qwen { args.push("--stream-shards".into()); }
+        args.push("--out".into()); args.push(out.clone());
+        args.push("--name".into());
+        args.push(format!("{} +{}", if inst.name.is_empty() { inst.id.clone() } else { inst.name.clone() },
+            if is_qwen { "PLE" } else { "Engram" }));
+    }
+    let attach2 = attach;
+    let model2 = inst.model_file.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut cmd = tokio::process::Command::new(&args[0]);
+        cmd.args(&args[1..]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => {
+            let mut m = app2.tune.lock().await;
+            m.insert(key2.clone(), json!({"phase":"failed","say":e.to_string()})); return; } };
+        let mut lines = vec![];
+        if let Some(stderr) = child.stderr.take() {
+            let mut r = BufReader::new(stderr).lines();
+            let mut out_lines = child.stdout.take().map(|o| BufReader::new(o).lines());
+            loop {
+                let line = tokio::select! {
+                    l = r.next_line() => l.ok().flatten(),
+                    l = async { match out_lines.as_mut() { Some(o) => o.next_line().await.ok().flatten(), None => None } } => l,
+                };
+                let Some(l) = line else { break };
+                lines.push(l.clone());
+                if lines.len() > 400 { lines.remove(0); }
+                let mut m = app2.tune.lock().await;
+                let mut base = m.get(&key2).cloned().unwrap_or(json!({}));
+                if let Some(arr) = base["log"].as_array_mut() { arr.push(json!({"t": unix_secs(), "msg": l})); }
+                m.insert(key2.clone(), base);
+            }
+        }
+        let status = child.wait().await.map(|s| s.success()).unwrap_or(false);
+        let mut m = app2.tune.lock().await;
+        let started = m.get(&key2).and_then(|v| v["started"].as_u64()).unwrap_or(unix_secs());
+        let say = if status {
+            if attach2 { "已合并进模型包（原地追加 ple 段），重启实例生效" } else { "重建完成" }
+        } else if attach2 { "合并失败，看日志最后几行" } else { "转换失败，看日志最后几行" };
+        m.insert(key2.clone(), json!({"phase": if status { "done" } else { "failed" },
+            "out": if attach2 { model2.clone() } else { out2 }, "inplace": attach2,
+            "elapsed": unix_secs().saturating_sub(started), "log": lines, "say": say}));
+    });
+    Json(json!({"ok":true,"started":true,"out": out}))
+}
+
+async fn api_engram_repack_status(State(app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String,String>>) -> Json<Value> {
+    let key = format!("engram:{}", q.get("id").cloned().unwrap_or_default());
+    let m = app.tune.lock().await;
+    Json(m.get(&key).cloned().unwrap_or(json!({"phase":"idle"})))
+}
+
+async fn api_memory_priv(Json(body): Json<Value>) -> Json<Value> {
+    let pw = body["password"].as_str().unwrap_or("").to_string();
+    if pw.is_empty() {
+        // 没给密码：先试免密，拿不到就告诉前端要授权
+        let res = tokio::task::spawn_blocking(system::memory_detail).await;
+        return match res {
+            Ok(v) if v["ok"] == true => Json(v),
+            Ok(v) => Json(v),
+            Err(e) => Json(json!({"ok": false, "say": format!("读取失败：{e}")})),
+        };
+    }
+    let res = tokio::task::spawn_blocking(move || system::dmidecode_with_password(&pw)).await;
+    match res {
+        Ok(v) => {
+            if v["ok"] == true { system::merge_sticks(v["sticks"].clone()); }
+            Json(v)
+        }
+        Err(e) => Json(json!({"ok": false, "say": format!("读取失败：{e}")})),
+    }
+}
+
+async fn api_memory_priv_old() -> Json<Value> {
+    let res = tokio::task::spawn_blocking(system::memory_detail).await;
+    match res {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({"ok": false, "say": format!("读取失败：{e}")})),
+    }
+}
+
+async fn api_debug(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let msg = q.get("msg").cloned().unwrap_or_default();
+    let path = "/tmp/moestrata-ui.log";
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+    Json(json!({"ok": true}))
+}
+
+
+/// 引擎速度：按两次 /metrics 计数差算速率（与 strata 的 decode_tok_s 同思路），带 1 秒缓存
+async fn engine_speeds(app: Arc<App>) -> Value {
+    let cli = reqwest::Client::builder().timeout(Duration::from_millis(1500)).build().unwrap();
+    let list = app.instances.lock().await.clone();
+    let mut out = app.speed.lock().await;
+    let now = std::time::Instant::now();
+    let mut result = serde_json::Map::new();
+    for inst in list {
+        if inst.url.is_empty() { continue; }
+        let Ok(r) = cli.get(format!("{}/metrics", inst.url.trim_end_matches('/'))).send().await else { continue };
+        let Ok(t) = r.text().await else { continue };
+        let grab = |name: &str| -> f64 {
+            t.lines().find(|l| !l.starts_with('#') && l.starts_with(name) && l.as_bytes().get(name.len())==Some(&b' '))
+                .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)
+        };
+        if let Some(old) = out.get(&inst.id) {
+            // 实时结果一直保留：模型不输出时显示上一次的速度，直到下一次生成结束才更新
+            if old["live"].as_bool().unwrap_or(false) {
+                result.insert(inst.id.clone(), old.clone());
+                continue;
+            }
+        }
+        let dec = grab("llamacpp:tokens_predicted_total");
+        let pre = grab("llamacpp:prompt_tokens_total");
+        let mut decode_tps = 0.0; let mut prefill_tps = 0.0;
+        if let Some(old) = out.get(&inst.id) {
+            let pd = old["dec"].as_f64().unwrap_or(dec);
+            let pp = old["pre"].as_f64().unwrap_or(pre);
+            let pts = old["ts"].as_u64().unwrap_or(0) as f64;
+            let dt = (unix_secs() as f64 - pts).max(0.2);
+            decode_tps = ((dec - pd) / dt).max(0.0);
+            prefill_tps = ((pre - pp) / dt).max(0.0);
+        }
+        let v = json!({"dec": dec, "pre": pre, "ts": unix_secs(),
+            "decode_tps": (decode_tps*10.0).round()/10.0,
+            "prefill_tps": (prefill_tps*10.0).round()/10.0});
+        out.insert(inst.id.clone(), v.clone());
+        result.insert(inst.id.clone(), json!({"decode_tps": v["decode_tps"], "prefill_tps": v["prefill_tps"], "dec": dec, "pre": pre, "ts": unix_secs()}));
+    }
+    let _ = now;
+    Value::Object(result)
+}
+
+fn unix_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+async fn api_system_live(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut v = system::live();
+    v["engines"] = engine_speeds(app).await;
+    Json(v)
+}
+
+async fn api_system(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let force = q.get("refresh").map(|v| v == "1").unwrap_or(false);
+    let cached = tokio::task::spawn_blocking(move || system::report_cached(force)).await
+        .unwrap_or_else(|e| json!({"cached": false, "error": e.to_string(), "data": null}));
+    Json(cached)
+}
+
+async fn api_advisor_context(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").cloned().unwrap_or_default();
+    let list = app.instances.lock().await.clone();
+    let inst = list.into_iter().find(|x| x.id == id).unwrap_or_default();
+    let mut facts = system::report();
+    facts["instance"] = json!({"id": inst.id, "engine": inst.engine, "ctx": inst.ctx, "kv": inst.kv,
+        "ncmoe": inst.ncmoe, "ubatch": inst.ubatch, "threads": inst.threads,
+        "thinking": inst.thinking, "vision": inst.vision, "url": inst.url,
+        "memory_table": inst.memory_table});
+    facts["engram"] = tuner::engram_info(&inst.model_file, &inst.engine);
+    if !inst.url.is_empty() {
+        let h = health_of(&inst.url).await;
+        facts["engine_health"] = h;
+    }
+    Json(json!({"ok": true, "guide": advisor::GUIDE, "context": advisor::context_json(&inst, &facts)}))
+}
+
+/// AI 顾问：独立会话，不碰普通对话；后端可以是本机实例，也可以是云端 OpenAI 兼容地址。
+async fn api_advisor_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let target = body["target"].as_str().unwrap_or("").to_string();      // 实例 id
+    let cloud = body["cloud"].as_str().unwrap_or("").to_string();        // 云端 provider id
+    let msgs = body["messages"].clone();
+
+    let (url, model, key) = if !cloud.is_empty() {
+        let list = load_cloud();
+        let Some(c) = list.into_iter().find(|c| c.id == cloud) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "没有这个云端 provider"}))).into_response();
+        };
+        (format!("{}/chat/completions", c.base_url.trim_end_matches('/')), c.model, c.api_key)
+    } else {
+        let list = app.instances.lock().await.clone();
+        let Some(inst) = list.into_iter().find(|x| x.id == target) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "没有这个实例"}))).into_response();
+        };
+        let m = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
+        (format!("{}/v1/chat/completions", inst.url.trim_end_matches('/')), m, String::new())
+    };
+
+    let mut facts = system::report();
+    if let Some(inst) = app.instances.lock().await.iter().find(|x| x.id == target) {
+        facts["instance"] = json!({"id": inst.id, "engine": inst.engine, "ctx": inst.ctx,
+            "kv": inst.kv, "ncmoe": inst.ncmoe, "ubatch": inst.ubatch, "threads": inst.threads,
+            "thinking": inst.thinking, "vision": inst.vision});
+        if !inst.url.is_empty() { facts["engine_health"] = health_of(&inst.url).await; }
+    }
+    let system = format!("{}\n\n【机器事实】\n{}", advisor::GUIDE, serde_json::to_string_pretty(&facts).unwrap_or_default());
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    if let Some(arr) = msgs.as_array() { messages.extend(arr.iter().cloned()); }
+
+    let payload = json!({"model": model, "messages": messages, "stream": true, "max_tokens": 3072,
+        // 本地小模型常把预算烧在思考上：默认关思考，让正文出来
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "low"});
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(900)).build().unwrap();
+    let mut req = cli.post(&url).json(&payload);
+    if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return (code, Json(json!({"error": text}))).into_response();
+    }
+    stream_out(resp, 12).await
+}
+
+
+
+// ---------------------------------------------------------------- AI 辅助深度调优
+
+/// 喂给 AI 的「引擎运行规则」：basalt 0.5.7 的配置面与硬约束
+fn ai_engine_rules() -> String {
+    r#"basalt 0.5.7 配置（version 2）：
+- models[]：model、alias、gpu（0/1/0,1/all）、gpu-mode（peer|split|tensor，仅 ≥2 卡可用）、
+  kv（fp8|int8|q4_0|k8v4，按架构支持）、max-context、vision（off|dynamic|cpu|gpu0/gpu1）、fit-max-tokens、parallel。
+- engine：idle-sleep、resident-experts、vram-reserve-mib、resident-budget-gib、ram-reserve-mib、
+  prompt-cache-every、conversation-cache-mib/slots/disk-mib/recheck、relaxed-drafting、expert-profile-save。
+- server：host、port、cors-origin（必须显式）。
+硬约束：
+- qwen4exp（Qwen3.8-Flash-Next）把 per_layer_token_embd.weight（PLE）当架构必需项；缺表无法启动。
+  PLE 由 --ple-row-cache（默认 1048576 行）、--ple-io direct|ram、--ple-inflight（默认 256）控制读取，
+  这些是 CLI 参数，不在 config 文件里。
+- 单卡不能设 gpu-mode；kv 超出模型支持会直接启动失败；max-context 有 elastic KV 上限（本机实测 532480 格）。
+- 显存里 expert cache 与 KV 共享：ctx 拉满会把专家挤出显存，解码会掉到 40 tok/s 以下。
+- 常见可调字段（本调优器会实测）：ubatch、batch、threads、kv、ncmoe、ctx。
+- 本地 16 GB 卡经验：ctx 32k–64k + int8 KV 比 256k + q4_0 稳；线程取物理核附近；ub 过高会踩内核慢路径。
+"#.to_string()
+}
+
+fn strip_html(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c { '<' => in_tag = true, '>' => in_tag = false, _ if !in_tag => out.push(c), _ => {} }
+    }
+    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
+        .split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Bing 网页检索（无需 key）：取标题、链接、摘要。失败返回空。
+async fn web_search_bing(q: &str, n: usize) -> Vec<Value> {
+    let url = format!("https://www.bing.com/search?q={}&setlang=zh-CN&cc=cn", urlencoding(q));
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36")
+        .build().unwrap();
+    let html = match cli.get(&url).header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6").send().await {
+        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+        _ => return vec![],
+    };
+    let mut out = vec![];
+    let mut rest: &str = &html;
+    while out.len() < n {
+        let Some(i) = rest.find("class=\"b_algo\"") else { break };
+        let end = (i + 12000).min(rest.len());
+        let seg = match rest.get(i..end) { Some(x) => x, None => break };
+        let mut title = String::new(); let mut link = String::new(); let mut snip = String::new();
+        if let Some(h) = seg.find("<h2") {
+            if let Some(after) = seg.get(h..) {
+                if let Some(hi) = after.find("href=\"") {
+                    if let Some(u) = after.get(hi + 6..) {
+                        let e = u.find('"').unwrap_or(0);
+                        link = u[..e].to_string();
+                        if let Some(gt) = u.get(e..).and_then(|x| x.find('>')) {
+                            let ts = e + gt + 1;
+                            if let Some(tail) = u.get(ts..) {
+                                let te = tail.find("</a>").unwrap_or(tail.len());
+                                title = strip_html(&tail[..te]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = seg.find("<p") {
+            if let Some(tail) = seg.get(p..) {
+                if let Some(gt) = tail.find('>') {
+                    if let Some(x) = tail.get(gt + 1..) {
+                        let pe = x.find("</p>").unwrap_or(x.len());
+                        snip = strip_html(&x[..pe]);
+                    }
+                }
+            }
+        }
+        if !link.is_empty() && !title.is_empty() {
+            out.push(json!({"title": title.chars().take(80).collect::<String>(),
+                "url": link, "snippet": snip.chars().take(240).collect::<String>()}));
+        }
+        rest = match rest.get(i + 14..) { Some(x) => x, None => break };
+    }
+    out
+}
+
+async fn ai_emit(tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>, v: Value) {
+    let _ = tx.send(Ok(bytes::Bytes::from(format!("{}\n", v)))).await;
+}
+
+/// 在 AI 输出里抠出 JSON（允许被 ``` 包住）
+fn extract_json_obj(s: &str) -> Option<Value> {
+    let a = s.find('{')?;
+    let b = s.rfind('}')?;
+    serde_json::from_str::<Value>(&s[a..=b]).ok()
+}
+
+async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
+    tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>) {
+    let target = body["target"].as_str().unwrap_or("").to_string();
+    let cloud = body["cloud"].as_str().unwrap_or("").to_string();
+    let effort = body["effort"].as_str().unwrap_or("high").to_string();
+    let web = body["web"].as_bool().unwrap_or(true);
+
+    ai_emit(&tx, json!({"type":"step","msg":"读取引擎运行规则与实例参数…"})).await;
+    let inst = {
+        let list = app.instances.lock().await;
+        match list.iter().find(|x| x.id == id).cloned() {
+            Some(x) => x, None => { ai_emit(&tx, json!({"type":"error","msg":"没有这个实例"})).await; return; }
+        }
+    };
+    let facts = system::report();
+    let prof = tuner::profile(&inst.model_file);
+    let hw = tuner::hardware();
+    let rec = tuner::recommend(&prof, &hw, &inst.engine, &json!({"ctx": inst.ctx, "priority":"balance"}));
+    let plan = tuner::plan(&prof, &hw, rec["engine"].as_str().unwrap_or(&inst.engine));
+    let en = tuner::engram_info(&inst.model_file, &inst.engine);
+
+    let ctx_json = json!({
+        "instance": {"id": inst.id, "engine": inst.engine, "ctx": inst.ctx, "kv": inst.kv,
+            "ncmoe": inst.ncmoe, "batch": inst.batch, "ubatch": inst.ubatch, "threads": inst.threads,
+            "gpu": inst.gpu, "gpu_mode": inst.gpu_mode, "vision": inst.vision,
+            "memory_table": inst.memory_table, "model_file": inst.model_file},
+        "model": {"size_gb": prof.size_gb, "quant": prof.quant, "moe": prof.moe,
+            "active_b": prof.active_b, "mtp": prof.has_mtp, "basalt": prof.basalt},
+        "hardware": {"gpu": hw.gpu_name, "vram_gb": hw.vram_gb, "free_vram_gb": hw.free_vram_gb,
+            "ram_gb": hw.ram_gb, "cores": hw.cores},
+        "engram": {"present": en["present"], "kind": en["kind"], "bytes": en["bytes"]},
+        "rule_candidates": plan["candidates"],
+        "rule_engine": rec
+    });
+
+    // 网络检索：Bing，取两组关键词
+    let mut evidence = String::new();
+    if web {
+        let short = std::path::Path::new(&inst.model_file).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let qs = vec![
+            format!("basalt {} 调优 参数", short),
+            format!("{} {} 显存 kv ubatch 调优", inst.engine, short),
+        ];
+        for q in qs {
+            ai_emit(&tx, json!({"type":"search","msg":format!("网络检索：{}", q)})).await;
+            let hits = web_search_bing(&q, 3).await;
+            if hits.is_empty() {
+                ai_emit(&tx, json!({"type":"tool","msg":"  没有拿到结果（可能被搜索源限流）"})).await;
+                continue;
+            }
+            for h in &hits {
+                ai_emit(&tx, json!({"type":"tool","msg":format!("  · {}", h["title"].as_str().unwrap_or(""))})).await;
+            }
+            evidence.push_str(&format!("\n### 搜索：{}\n", q));
+            for h in hits {
+                evidence.push_str(&format!("- {} ({})\n  {}\n", h["title"].as_str().unwrap_or(""),
+                    h["url"].as_str().unwrap_or(""), h["snippet"].as_str().unwrap_or("")));
+            }
+        }
+        if evidence.chars().count() > 6000 { evidence = evidence.chars().take(6000).collect(); }
+    }
+
+    let (url, model, key) = match resolve_ai_model(&app, &target, &cloud).await {
+        Ok(v) => v,
+        Err(e) => { ai_emit(&tx, json!({"type":"error","msg":e})).await; return; }
+    };
+    ai_emit(&tx, json!({"type":"step","msg":format!("AI 模型：{}（思考强度 {}）", model, effort)})).await;
+
+    let system = format!("{}\n\n【引擎运行规则】\n{}\n\n【当前实例与硬件】\n{}",
+        advisor::GUIDE, ai_engine_rules(), serde_json::to_string_pretty(&ctx_json).unwrap_or_default());
+    let user = format!(
+        "请做深度调优前的盲点分析。规则引擎已给出的候选在上面的 rule_candidates 里。\n{}\
+         \n要求：\n1) 指出规则候选没覆盖的盲点（显存/上下文/带宽/引擎特性/模型架构）；\n\
+         2) 给出最多 6 条可实测的额外候选，field 只能是 ubatch、batch、threads、kv、ncmoe 之一（ctx 是用户给定的硬约束，不要改），value 必须是具体值；\n\
+         3) 如果网络检索有相关内容就引用，没有就明说；\n\
+         4) 最终只输出一个 JSON 对象，不要解释文字，格式：\n\
+         {{\"summary\":\"一句话结论\",\"blind_spots\":[{{\"issue\":\"...\",\"why\":\"...\"}}],\n\
+         \"candidates\":[{{\"field\":\"ubatch\",\"value\":\"64\",\"why\":\"...\"}}],\"risks\":[\"...\"]}}",
+        if evidence.is_empty() { "\n（本次没有网络检索结果）\n".to_string() } else { format!("\n【网络检索结果】\n{}\n", evidence) });
+
+    let payload = {
+        let mut p = json!({"model": model, "stream": true, "max_tokens": 4096, "temperature": 0.2,
+            "messages": [{"role":"system","content":system},{"role":"user","content":user}]});
+        if effort != "off" {
+            p["reasoning_effort"] = json!(effort);
+            p["chat_template_kwargs"] = json!({"enable_thinking": true});
+        } else {
+            p["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+        p
+    };
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(900)).build().unwrap();
+    let mut req = cli.post(&url).json(&payload);
+    if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => { ai_emit(&tx, json!({"type":"error","msg":format!("模型连接失败：{e}")})).await; return; }
+    };
+    if !resp.status().is_success() {
+        let code = resp.status(); let text = resp.text().await.unwrap_or_default();
+        ai_emit(&tx, json!({"type":"error","msg":format!("模型返回 {code}：{}", text.chars().take(300).collect::<String>())})).await;
+        return;
+    }
+    ai_emit(&tx, json!({"type":"step","msg":"模型开始分析（思考过程略过，只显示输出）…"})).await;
+
+    let mut full = String::new();
+    let mut buf = String::new();
+    let mut reasoning_seen = false;
+    let mut up = resp.bytes_stream();
+    while let Some(chunk) = up.next().await {
+        let Ok(b) = chunk else { break };
+        buf.push_str(&String::from_utf8_lossy(&b));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim().to_string();
+            buf = buf[pos + 1..].to_string();
+            let Some(d) = line.strip_prefix("data:") else { continue };
+            let d = d.trim();
+            if d.is_empty() || d == "[DONE]" { continue; }
+            let Ok(j) = serde_json::from_str::<Value>(d) else { continue };
+            let delta = &j["choices"][0]["delta"];
+            if !reasoning_seen {
+                if let Some(_r) = delta["reasoning_content"].as_str() {
+                    reasoning_seen = true;
+                    ai_emit(&tx, json!({"type":"thinking","msg":"模型思考中…"})).await;
+                }
+            }
+            if let Some(c) = delta["content"].as_str() {
+                if !c.is_empty() {
+                    full.push_str(c);
+                    ai_emit(&tx, json!({"type":"delta","text": c})).await;
+                }
+            }
+        }
+    }
+    let parsed = extract_json_obj(&full);
+    match parsed {
+        Some(v) => {
+            let cands: Vec<Value> = v["candidates"].as_array().cloned().unwrap_or_default();
+            ai_emit(&tx, json!({"type":"result","summary": v["summary"], "blind_spots": v["blind_spots"],
+                "candidates": cands, "risks": v["risks"], "raw": full.chars().take(4000).collect::<String>()})).await;
+        }
+        None => {
+            ai_emit(&tx, json!({"type":"result","summary":"模型没有按 JSON 输出，已保留原文","candidates":[],
+                "blind_spots":[],"risks":[],"raw": full.chars().take(6000).collect::<String>()})).await;
+        }
+    }
+}
+
+async fn resolve_ai_model(app: &Arc<App>, target: &str, cloud: &str) -> Result<(String, String, String), String> {
+    if !cloud.is_empty() {
+        let list = load_cloud();
+        let Some(c) = list.into_iter().find(|c| c.id == cloud) else { return Err("没有这个云端 provider".into()) };
+        return Ok((format!("{}/chat/completions", c.base_url.trim_end_matches('/')), c.model, c.api_key));
+    }
+    let list = app.instances.lock().await.clone();
+    let Some(inst) = list.into_iter().find(|x| x.id == target) else { return Err("没有这个本地实例".into()) };
+    if inst.url.is_empty() { return Err("本地实例没有地址".into()); }
+    let m = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
+    Ok((format!("{}/v1/chat/completions", inst.url.trim_end_matches('/')), m, String::new()))
+}
+
+async fn api_ai_tune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Json(body): Json<Value>) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+    tokio::spawn(async move { run_ai_tune(app, id, body, tx).await; });
+    let body_stream = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body_stream).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ---------------------------------------------------------------- 一键优化 / 一键部署
+async fn bench_instance(url: &str) -> Value {
+    if url.is_empty() { return json!({"ok": false, "say": "实例没有地址"}); }
+    let model = served_model(url).await.unwrap_or_default();
+    let filler = "本地推理引擎通过分层缓存与专家路由来平衡显存与内存。".repeat(40);
+    let prompt = format!("{filler}\n\n请用一句话总结上面在讲什么。");
+    let body = json!({"model": model, "stream": true, "max_tokens": 32,
+        "messages": [{"role": "user", "content": prompt}]});
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().unwrap();
+    let t0 = std::time::Instant::now();
+    let resp = match cli.post(format!("{}/v1/chat/completions", url.trim_end_matches('/'))).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "say": e.to_string()}),
+    };
+    let mut first = None;
+    let mut text = String::new();
+    let mut prefill_tps: Option<f64> = None;
+    let mut decode_tps: Option<f64> = None;
+    let mut up = resp.bytes_stream();
+    while let Some(chunk) = up.next().await {
+        let Ok(b) = chunk else { break };
+        let s = String::from_utf8_lossy(&b).to_string();
+        for line in s.lines() {
+            let Some(d) = line.strip_prefix("data:") else { continue };
+            let d = d.trim();
+            if d.is_empty() || d == "[DONE]" { continue; }
+            if let Ok(j) = serde_json::from_str::<Value>(d) {
+                if let Some(t) = j.get("timings") {
+                    if let Some(v) = t["prompt_per_second"].as_f64() { prefill_tps = Some(v); }
+                    if let Some(v) = t["predicted_per_second"].as_f64() { decode_tps = Some(v); }
+                }
+                let d0 = &j["choices"][0]["delta"];
+                if let Some(c) = d0["content"].as_str().or_else(|| d0["reasoning_content"].as_str()) {
+                    if first.is_none() { first = Some(t0.elapsed().as_secs_f64()); }
+                    text.push_str(c);
+                }
+            }
+        }
+    }
+    let total = t0.elapsed().as_secs_f64();
+    let n = text.chars().count().max(1) as f64;
+    let ttft = first.unwrap_or(total);
+    json!({"ok": true, "ttft_s": ttft, "total_s": total,
+           "chars": text.chars().count(), "chars_per_s": n / (total - ttft).max(0.05),
+           "prefill_tps": prefill_tps, "decode_tps": decode_tps,
+           "sample": text.chars().take(60).collect::<String>()})
+}
+
+/// 一键优化：规则算出该改什么；带 apply=1 时先测当前速度，再写回配置（可选重启）。
+async fn api_autotune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Json(body): Json<Value>) -> Json<Value> {
+    let apply = body["apply"].as_bool().unwrap_or(false);
+    let restart = body["restart"].as_bool().unwrap_or(false);
+    let list = app.instances.lock().await.clone();
+    let Some(inst) = list.iter().find(|x| x.id == id).cloned() else {
+        return Json(json!({"ok": false, "say": "没有这个实例"}));
+    };
+    let rep = system::report_cached(false);
+    let facts = rep["data"].clone();
+    let vram = facts["gpu"][0]["vram_mib"].as_u64().unwrap_or(0);
+    let ram_total = facts["ram"]["total_gib"].as_u64().unwrap_or(0);
+    let suggestions = advisor::suggest(vram, ram_total, &inst.engine, inst.ctx, &inst.kv, inst.ncmoe);
+
+    let mut plan = vec![];
+    for s in &suggestions {
+        let cur = match s.key.as_str() {
+            "ctx" => inst.ctx.to_string(),
+            "kv" => inst.kv.clone(),
+            "ncmoe" => inst.ncmoe.to_string(),
+            "ubatch" => inst.ubatch.to_string(),
+            "ram_keep" => inst.ram_keep_gib.to_string(),
+            "thinking" => inst.thinking.to_string(),
+            _ => String::new(),
+        };
+        if cur != s.value { plan.push(json!({"key": s.key, "from": cur, "to": s.value, "why": s.reason})); }
+    }
+
+    let before = bench_instance(&inst.url).await;
+    if !apply {
+        return Json(json!({"ok": true, "plan": plan, "measured": before,
+            "say": if plan.is_empty() { "当前配置已在推荐区间".to_string() }
+                   else { format!("有 {} 项可优化，点「应用」写入并可选重启", plan.len()) }}));
+    }
+    // 应用
+    let mut newi = inst.clone();
+    for p in &plan {
+        let v = p["to"].as_str().unwrap_or("");
+        match p["key"].as_str() {
+            Some("ctx") => newi.ctx = v.parse().unwrap_or(newi.ctx),
+            Some("kv") => newi.kv = v.to_string(),
+            Some("ncmoe") => newi.ncmoe = v.parse().unwrap_or(newi.ncmoe),
+            Some("ubatch") => newi.ubatch = v.parse().unwrap_or(newi.ubatch),
+            Some("ram_keep") => newi.ram_keep_gib = v.parse().unwrap_or(newi.ram_keep_gib),
+            Some("thinking") => newi.thinking = v == "true" || v == "medium",
+            _ => {}
+        }
+    }
+    {
+        let mut list = app.instances.lock().await;
+        if let Some(pos) = list.iter().position(|x| x.id == id) { list[pos] = newi.clone(); }
+        let _ = save_instances(&list);
+    }
+    let ub_plan = plan.iter().find(|p| p["key"] == "ubatch").cloned();
+    let ub_old = inst.ubatch;
+    if restart {
+        let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
+        let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
+    }
+    let mut after = if restart { bench_instance(&inst.url).await } else { json!({"ok": false, "say": "未重启，速度对比跳过"}) };
+    let mut verdict = String::new();
+
+    // ubatch 这类参数在不同量化/模型上最优值差异很大：实测对比，变慢就自动回退
+    if restart && ub_plan.is_some() {
+        let b = before["prefill_tps"].as_f64().unwrap_or(0.0);
+        let a = after["prefill_tps"].as_f64().unwrap_or(0.0);
+        if b > 0.0 && a > 0.0 {
+            if a + 1.0 < b * 0.95 {
+                verdict = format!(" · ubatch 实测变慢（预填 {b:.0}→{a:.0} tok/s），已回退");
+                newi.ubatch = ub_old;
+                {
+                    let mut list = app.instances.lock().await;
+                    if let Some(pos) = list.iter().position(|x| x.id == id) { list[pos] = newi.clone(); }
+                    let _ = save_instances(&list);
+                }
+                let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
+                let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
+                after = bench_instance(&inst.url).await;
+            } else {
+                verdict = format!(" · ubatch 实测更快（预填 {b:.0}→{a:.0} tok/s）");
+            }
+        }
+    }
+    Json(json!({"ok": true, "applied": plan, "before": before, "after": after, "verdict": verdict,
+        "say": format!("已写入 {} 项{}{}", plan.len(), if restart { "，并已重启实测" } else { "，重启后生效" }, verdict)}))
+}
+
+/// 一键部署：给一个模型文件，自动挑引擎与参数、登记实例、拉起、等就绪。
+
+/// 短提示、长输出：只测解码速度（tok/s）
+async fn bench_decode(url: &str, n: u64) -> Value {
+    if url.is_empty() { return json!({"ok": false, "say": "没有地址"}); }
+    let model = served_model(url).await.unwrap_or_default();
+    let body = json!({"model": model, "stream": true, "max_tokens": n, "temperature": 0.7,
+        "messages": [{"role":"user","content":"用中文写一段关于本地大模型推理的说明，尽量写满。"}]});
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap();
+    let t0 = std::time::Instant::now();
+    let resp = match cli.post(format!("{}/v1/chat/completions", url.trim_end_matches('/'))).json(&body).send().await {
+        Ok(r) => r, Err(e) => return json!({"ok": false, "say": e.to_string()}),
+    };
+    let mut first=None; let mut chars=0usize; let mut dec: Option<f64> = None; let mut pre: Option<f64> = None;
+    let mut up = resp.bytes_stream();
+    while let Some(chunk) = up.next().await {
+        let Ok(b) = chunk else { break };
+        let s = String::from_utf8_lossy(&b).to_string();
+        for line in s.lines() {
+            let Some(d) = line.strip_prefix("data:") else { continue };
+            let d = d.trim(); if d.is_empty() || d=="[DONE]" { continue; }
+            if let Ok(j) = serde_json::from_str::<Value>(d) {
+                if let Some(t)=j.get("timings") {
+                    if let Some(v)=t["predicted_per_second"].as_f64(){ dec=Some(v); }
+                    if let Some(v)=t["prompt_per_second"].as_f64(){ pre=Some(v); }
+                }
+                let d0=&j["choices"][0]["delta"];
+                if let Some(c)=d0["content"].as_str().or_else(|| d0["reasoning_content"].as_str()) {
+                    if first.is_none(){ first=Some(t0.elapsed().as_secs_f64()); }
+                    chars += c.chars().count();
+                }
+            }
+        }
+    }
+    let total=t0.elapsed().as_secs_f64();
+    let tps = dec.unwrap_or_else(|| chars as f64 / total.max(0.001));
+    json!({"ok": true, "decode_tps": (tps*10.0).round()/10.0,
+        "prefill_tps": pre.map(|v|(v*10.0).round()/10.0),
+        "ttft": first.map(|v|(v*100.0).round()/100.0),
+        "tokens": chars, "seconds": (total*10.0).round()/10.0})
+}
+
+async fn bench_best(url: &str, n: u64, times: usize) -> Value {
+    let mut best = json!({"ok": false});
+    for _ in 0..times {
+        let b = bench_decode(url, n).await;
+        if b["decode_tps"].as_f64().unwrap_or(0.0) > best["decode_tps"].as_f64().unwrap_or(0.0) { best = b; }
+    }
+    best
+}
+
+async fn wait_health(url: &str, secs: u64) -> bool {
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let hostport = url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let mut refused = 0;
+    while std::time::Instant::now() < deadline {
+        // 端口一直连不上且超过 25 秒，判定启动失败，别傻等满 180 秒
+        let reachable = std::net::TcpStream::connect(&hostport).is_ok();
+        if !reachable {
+            refused += 1;
+            if refused > 12 { return false; }
+        } else { refused = 0; }
+        if let Ok(r) = cli.get(format!("{}/health", url.trim_end_matches('/'))).send().await {
+            if r.status().is_success() {
+                let t = r.text().await.unwrap_or_default();
+                if t.contains("\"ok\"") || t.contains("\"status\":\"ok\"") { return true; }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    false
+}
+
+fn apply_patch(i: &mut Instance, field: &str, val: &str) {
+    match field {
+        "kv" => i.kv = val.to_string(),
+        "ubatch" => i.ubatch = val.parse().unwrap_or(i.ubatch),
+        "batch" => i.batch = val.parse().unwrap_or(i.batch),
+        "threads" => i.threads = val.parse().unwrap_or(i.threads),
+        "ncmoe" => i.ncmoe = val.parse().unwrap_or(i.ncmoe),
+        "ctx" => i.ctx = val.parse().unwrap_or(i.ctx),
+        "spec" => {
+            // 清掉历史遗留的 flag 与所有裸数字，避免出现 "-t 8 1 2 3 --spec-draft-n-max 4"
+            i.extra.retain(|x| x != "--spec-draft-n-max" && !x.chars().all(|c| c.is_ascii_digit()));
+            i.extra.push("--spec-draft-n-max".into());
+            i.extra.push(val.into());
+        }
+        _ => {}
+    }
+}
+
+/// 深度调优：分阶段坐标搜索 + 云端顾问补充候选
+
+
+/// 最近一次深度调优的实测结果（从 tuning/*.json 读，后端重启也不丢）
+fn last_tune_summary(id: &str) -> Option<Value> {
+    let dir = paths::home().join("tuning");
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if !n.starts_with(&format!("{id}-deep-")) || !n.ends_with(".json") { continue; }
+        if let Ok(md) = e.metadata() {
+            if let Ok(t) = md.modified() {
+                if newest.as_ref().map(|(nt, _)| t > *nt).unwrap_or(true) { newest = Some((t, e.path())); }
+            }
+        }
+    }
+    let (t, p) = newest?;
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+    let b = v["baseline"]["decode_tps"].as_f64().unwrap_or(0.0);
+    let f = v["final"]["decode_tps"].as_f64().unwrap_or(0.0);
+    if f <= 0.0 { return None; }
+    let at = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(json!({"baseline": b, "final": f,
+        "gain": if b > 0.0 { (f - b) / b * 100.0 } else { 0.0 },
+        "baseline_failed": b <= 0.0, "at": at}))
+}
+
+async fn api_tune_plan(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Json(prefs): Json<Value>) -> Json<Value> {
+    let Some(inst) = app.instances.lock().await.iter().find(|x| x.id==id).cloned() else {
+        return Json(json!({"ok":false,"say":"没有这个实例"}));
+    };
+    let prof = tuner::profile(&inst.model_file);
+    let hw = tuner::hardware();
+    let rec = tuner::recommend(&prof, &hw, &inst.engine, &prefs);
+    let cand = tuner::plan(&prof, &hw, &rec["engine"].as_str().unwrap_or("llamacpp"));
+    let engram = tuner::engram_info(&inst.model_file, &inst.engine);
+    let nvfp4 = json!({
+        "capable": hw.cc >= 12.0,
+        "already": tuner::is_nvfp4(&inst.model_file),
+        "gpu": hw.gpu_name,
+        "bytes": std::fs::metadata(&inst.model_file).map(|m| m.len()).unwrap_or(0)
+    });
+    Json(json!({"ok":true,"recommend":rec,"plan":cand,"instance":inst,"engram":engram,
+        "last_tune": last_tune_summary(&id), "nvfp4": nvfp4}))
+}
+
+async fn api_tune_strategy(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
+    let Some(inst) = app.instances.lock().await.iter().find(|x| x.id==id).cloned() else {
+        return Json(json!({"ok":false,"say":"没有这个实例"}));
+    };
+    let prof = tuner::profile(&inst.model_file);
+    let hw = tuner::hardware();
+    let plan = tuner::plan(&prof, &hw, &inst.engine);
+    Json(json!({"ok": true, "plan": plan, "instance": inst}))
+}
+
+/// 依赖安装：需要用户确认后才会执行
+async fn api_tune_deps_install(Json(body): Json<Value>) -> Json<Value> {
+    let name = body["name"].as_str().unwrap_or("");
+    let url = body["url"].as_str().unwrap_or("");
+    if name.is_empty() { return Json(json!({"ok":false,"say":"缺依赖名"})); }
+    if url.is_empty() { return Json(json!({"ok":false,"say":format!("{name} 暂无可用的自动下载地址，请手动安装")})); }
+    let id = assets::start(assets::new_jobs(), "deps".into(), name.into(), url.into()).await;
+    Json(json!({"ok":true,"id":id,"say":format!("已开始下载 {name}")}))
+}
+
+async fn api_tune_status(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
+    let m = app.tune.lock().await;
+    Json(m.get(&id).cloned().unwrap_or(json!({"phase":"idle"})))
+}
+
+/// 深度调优：后台执行，前端轮询进度
+async fn api_deep_tune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, body: Json<Value>) -> Json<Value> {
+    let gpu = body["gpu"].as_str().unwrap_or("").to_string();
+    let mut mem = body["mem"].as_bool().unwrap_or(false);
+    let ai_candidates = body["ai_candidates"].as_array().cloned().unwrap_or_default();
+    let ctx_pref = body["ctx"].as_u64().unwrap_or(0);
+    let Some(mut inst0) = app.instances.lock().await.iter().find(|x| x.id == id).cloned() else {
+        return Json(json!({"ok":false,"say":"没有这个实例"}));
+    };
+    if ctx_pref > 0 && inst0.ctx != ctx_pref {
+        inst0.ctx = ctx_pref;
+        let mut list = app.instances.lock().await;
+        if let Some(p) = list.iter().position(|x| x.id == id) { list[p].ctx = ctx_pref; }
+        let _ = save_instances(&list);
+    }
+    if inst0.memory_table == "off" { mem = false; }
+    if inst0.memory_table == "on" { mem = true; }
+    if !gpu.is_empty() && gpu != inst0.gpu {
+        inst0.gpu = gpu;
+        let mut list = app.instances.lock().await;
+        if let Some(p) = list.iter().position(|x| x.id == id) { list[p].gpu = inst0.gpu.clone(); }
+        let _ = save_instances(&list);
+    }
+    if inst0.url.is_empty() { return Json(json!({"ok":false,"say":"实例没有地址，先拉起一次"})); }
+    {
+        let mut m = app.tune.lock().await;
+        let cur = m.get(&id).cloned().unwrap_or(json!({}));
+        if cur["phase"] == json!("running") { return Json(json!({"ok":true,"already":true})); }
+        m.insert(id.clone(), json!({"phase":"running","done":0,"total":0,"current":"基线测速","started":unix_secs(),"log":[]}));
+    }
+    let app2 = app.clone();
+    let iid = id.clone();
+    tokio::spawn(async move { run_deep_tune(app2, iid, inst0, mem, ai_candidates).await; });
+    Json(json!({"ok":true,"started":true}))
+}
+
+async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai_candidates: Vec<Value>) {
+    let url = inst0.url.clone();
+    let dir = paths::home().join("tuning"); let _ = std::fs::create_dir_all(&dir);
+    let stamp = chrono_now();
+
+    let set = |app: &Arc<App>, v: Value| { let app = app.clone(); async move {
+        let mut m = app.tune.lock().await; m.insert(id_clone(&v), v); } };
+    // 简化：直接写字段辅助
+    macro_rules! upd {
+        ($v:expr) => {{
+            let mut m = app.tune.lock().await;
+            let mut base = m.get(&id).cloned().unwrap_or(json!({}));
+            if let (Some(b), Some(p)) = (base.as_object_mut(), $v.as_object()) {
+                for (k, val) in p { b.insert(k.clone(), val.clone()); }
+            }
+            m.insert(id.clone(), base);
+        }};
+    }
+    macro_rules! log {
+        ($t:expr) => {{
+            let mut m = app.tune.lock().await;
+            let mut base = m.get(&id).cloned().unwrap_or(json!({"log":[]}));
+            if let Some(arr) = base["log"].as_array_mut() { arr.push(json!({"t": unix_secs(), "msg": $t})); }
+            m.insert(id.clone(), base);
+        }};
+    }
+
+    if mem { setup_memory_table(&app, &id, &inst0).await; }
+
+    // 实例可能刚拉起：先等健康，避免基线直接失败成 0
+    if !wait_health(&url, 45).await {
+        log!("实例 45 秒内没就绪，仍尝试基线测速…".to_string());
+    }
+    let base_bench = bench_decode(&url, 160).await;
+    let base_tps = base_bench["decode_tps"].as_f64().unwrap_or(0.0);
+    if base_bench["ok"].as_bool() != Some(true) {
+        log!(format!("基线测速失败：{}", base_bench["say"].as_str().unwrap_or("实例没答话")));
+    }
+    let _ = std::fs::write(dir.join(format!("{id}-baseline-{stamp}.json")),
+        serde_json::to_string_pretty(&json!({"instance": inst0, "bench": base_bench})).unwrap_or_default());
+    log!(format!("基线 {} tok/s", (base_tps*10.0).round()/10.0));
+
+    // 精简候选：ubatch 2 个 + threads 1 + kv 1（有 MoE 再加 ncmoe 1）
+    let prof = tuner::profile(&inst0.model_file);
+    let hw = tuner::hardware();
+    let tplan = tuner::plan(&prof, &hw, &inst0.engine);
+    let mut by_field: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for c in tplan["candidates"].as_array().cloned().unwrap_or_default() {
+        let f = c["field"].as_str().unwrap_or("").to_string();
+        let v = c["value"].as_str().unwrap_or("").to_string();
+        if f.is_empty() || v.is_empty() || f == "spec" { continue; }
+        by_field.entry(f).or_default().push(v);
+    }
+    let mut stages: Vec<(String, Vec<String>)> = vec![];
+    for (f, cap) in [("ubatch",2),("threads",1),("kv",1),("ncmoe",1)] {
+        if let Some(vals) = by_field.get(f) { let take: Vec<String> = vals.iter().take(cap).cloned().collect(); if !take.is_empty() { stages.push((f.to_string(), take)); } }
+    }
+    // AI 补充候选：只收可实测字段，和规则候选去重
+    let allowed = ["ubatch", "batch", "threads", "kv", "ncmoe"];
+    let mut trials: Vec<(String, String)> = vec![];
+    for (f, vals) in stages { for v in vals { trials.push((f.clone(), v)); } }
+    let mut ai_added = 0usize;
+    for c in &ai_candidates {
+        let f = c["field"].as_str().unwrap_or("").to_string();
+        let v = c["value"].as_str().map(|x| x.to_string())
+            .unwrap_or_else(|| c["value"].to_string()).trim().to_string();
+        if !allowed.contains(&f.as_str()) || v.is_empty() { continue; }
+        if f != "kv" && !v.chars().all(|x| x.is_ascii_digit() || x == '-') { continue; }
+        if f == "kv" && !["fp8", "int8", "q4_0", "q8_0", "k8v4", "fp16"].contains(&v.as_str()) { continue; }
+        if trials.iter().any(|(a, b)| a == &f && b == &v) { continue; }
+        trials.push((f, v)); ai_added += 1;
+    }
+    let total: usize = trials.len();
+    upd!(json!({"total": total, "baseline_tps": base_tps, "best_tps": base_tps, "ai_added": ai_added}));
+    log!(format!("候选 {} 个（其中 AI 补充 {} 个）：{}", total, ai_added,
+        trials.iter().map(|(f, v)| format!("{}={}", f, v)).collect::<Vec<_>>().join(" ")));
+
+    let mut best_tps = base_tps;
+    let mut best = inst0.clone();
+    let mut cur = inst0.clone();
+    let mut history: Vec<Value> = vec![json!({"stage":"baseline","value":"当前配置","bench":base_bench})];
+    let mut done = 0usize;
+    for (field, v) in trials {
+        done += 1;
+        let mut trial = cur.clone();
+        apply_patch(&mut trial, &field, &v);
+        upd!(json!({"done": done, "current": format!("{} = {}", field, v), "best_tps": best_tps}));
+        log!(format!("[{} / {}] {} = {}", done, total, field, v));
+        {
+            let mut list = app.instances.lock().await;
+            if let Some(p) = list.iter().position(|x| x.id == id) { list[p] = trial.clone(); }
+            let _ = save_instances(&list);
+        }
+        let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
+        let ready = wait_health(&url, 150).await;
+        let bench = if ready { bench_best(&url, 160, 2).await } else { json!({"ok":false,"say":"启动超时"}) };
+        let tps = bench["decode_tps"].as_f64().unwrap_or(0.0);
+        history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench}));
+        log!(format!("    → {}", if bench["ok"].as_bool().unwrap_or(false) { format!("{:.1} tok/s", tps) } else { "失败".into() }));
+        if bench["ok"].as_bool().unwrap_or(false) && tps > best_tps { best_tps = tps; best = trial.clone(); }
+        cur = trial;
+    }
+
+    // 恢复最优配置并启动（收尾阶段：界面要能看到在做什么）
+    upd!(json!({"current": "收尾：应用最优配置…"}));
+    log!("候选测完，正在应用最优配置并重启复测…".to_string());
+    {
+        let mut list = app.instances.lock().await;
+        if let Some(p) = list.iter().position(|x| x.id == id) { list[p] = best.clone(); }
+        let _ = save_instances(&list);
+    }
+    let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
+    upd!(json!({"current": "收尾：等待实例就绪并最终复测…"}));
+    log!("实例重启中，等待健康检查（最多 3 分钟）…".to_string());
+    let ready = wait_health(&url, 180).await;
+    if !ready { log!("实例 3 分钟内没有就绪；沿用候选里最好的成绩".to_string()); }
+    let final_tps = if ready { bench_best(&url, 160, 3).await } else { json!({"ok":false}) };
+    let ft = final_tps["decode_tps"].as_f64().unwrap_or(best_tps);
+    let _ = std::fs::write(dir.join(format!("{id}-deep-{stamp}.json")),
+        serde_json::to_string_pretty(&json!({"baseline": base_bench, "best": best, "history": history, "final": final_tps})).unwrap_or_default());
+
+    let elapsed = {
+        let m = app.tune.lock().await;
+        unix_secs().saturating_sub(m.get(&id).and_then(|v| v["started"].as_u64()).unwrap_or(unix_secs()))
+    };
+    // 测试报告：候选/最终的解码速度分布、预填充、上下文、记忆表状态
+    let mut tps_list: Vec<f64> = history.iter()
+        .filter(|h| h["stage"].as_str() != Some("baseline") && h["bench"]["ok"].as_bool() == Some(true))
+        .filter_map(|h| h["bench"]["decode_tps"].as_f64()).collect();
+    if ft > 0.0 { tps_list.push(ft); }
+    let (dmax, dmin, davg) = if tps_list.is_empty() { (0.0, 0.0, 0.0) } else {
+        let mx = tps_list.iter().cloned().fold(f64::MIN, f64::max);
+        let mn = tps_list.iter().cloned().fold(f64::MAX, f64::min);
+        (mx, mn, tps_list.iter().sum::<f64>() / tps_list.len() as f64)
+    };
+    let bench_tokens: u64 = history.iter().filter_map(|h| h["bench"]["tokens"].as_u64()).sum::<u64>()
+        + final_tps["tokens"].as_u64().unwrap_or(0);
+    let en = tuner::engram_info(&best.model_file, &best.engine);
+    let row_bytes = en["row_bytes"].as_u64().unwrap_or(0);
+    let calls_est = bench_tokens.saturating_mul(16);
+    let final_secs = final_tps["seconds"].as_f64().unwrap_or(0.0);
+    let read_est = if row_bytes > 0 && final_secs > 0.0 {
+        calls_est as f64 * row_bytes as f64 / final_secs / 1_048_576.0
+    } else { 0.0 };
+    let report = json!({
+        "ctx": best.ctx, "kv": best.kv, "ubatch": best.ubatch, "ncmoe": best.ncmoe, "threads": best.threads,
+        "decode_max": dmax, "decode_min": dmin, "decode_avg": davg, "decode_final": ft,
+        "baseline_tps": base_tps, "prefill_tps": final_tps["prefill_tps"].as_f64().unwrap_or(0.0),
+        "ttft_s": final_tps["ttft"].as_f64().unwrap_or(0.0),
+        "trials": tps_list.len(),
+        "memtable": {
+            "present": en["present"], "kind": en["kind"], "bytes": en["bytes"],
+            "rows": en["rows"], "row_bytes": row_bytes, "policy": best.memory_table,
+            "calls_est": calls_est, "read_mib_s_est": read_est,
+            "note": "basalt 0.5.7 的 /metrics 不暴露 PLE 计数；调用数与读取速度按 16 行/token 估算"
+        }
+    });
+    upd!(json!({
+        "phase":"done", "done": total, "total": total, "current":"完成",
+        "report": report,
+        "baseline_tps": base_tps, "best_tps": ft, "candidate_best_tps": best_tps,
+        "baseline_ok": base_bench["ok"].as_bool().unwrap_or(false), "elapsed": elapsed,
+        "final": final_tps, "final_ok": final_tps["ok"].as_bool().unwrap_or(false), "best_cfg": best, "history": history
+    }));
+    log!("完成");
+}
+
+fn id_clone(v: &Value) -> String { v["__id"].as_str().unwrap_or("").to_string() }
+
+fn chrono_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    secs.to_string()
+}
+
+async fn api_quickdeploy(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let file = body["model_file"].as_str().unwrap_or("").to_string();
+    if file.is_empty() || !std::path::Path::new(&file).exists() {
+        return Json(json!({"ok": false, "say": "模型文件不存在"}));
+    }
+    let lower = file.to_lowercase();
+    let engine = if lower.ends_with(".basalt") { "basalt" } else { "llamacpp" };
+    let id = body["id"].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
+        std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().to_lowercase().replace(['.', '_', ' '], "-"))
+            .unwrap_or_else(|| "model".into())
+    });
+    let port = body["port"].as_u64().unwrap_or(8095) as u16;
+    // 显存/内存决定初始参数
+    let rep = system::report_cached(false);
+    let vram = rep["data"]["gpu"][0]["vram_mib"].as_u64().unwrap_or(0);
+    let free_vram = vram.saturating_sub(rep["data"]["gpu"][0]["used_mib"].as_u64().unwrap_or(0));
+    let ctx = if free_vram > 12000 { 32768 } else { 16384 };
+    let mut inst = Instance { id: id.clone(), name: id.clone(), engine: engine.into(), url: format!("http://127.0.0.1:{port}"),
+        model_file: file.clone(), port, ctx, kv: "int8".into(), gpu: "gpu0".into(), thinking: true,
+        ubatch: if engine == "llamacpp" { 31 } else { 512 }, threads: 12, ..Instance::default() };
+    if engine == "llamacpp" { inst.ncmoe = 12; }
+    {
+        let mut list = app.instances.lock().await;
+        if let Some(pos) = list.iter().position(|x| x.id == id) { list[pos] = inst.clone(); } else { list.push(inst.clone()); }
+        let _ = save_instances(&list);
+    }
+    let started = api_start(State(app.clone()), AxPath(id.clone())).await.0;
+    Json(json!({"ok": true, "instance": inst, "start": started,
+        "say": "已登记并拉起，参数按当前显存自动选（16k–32k ctx / int8 KV / ncmoe 12）"}))
+}
+
+async fn api_engines_storage() -> Json<Value> { Json(install::storage_info()) }
+
+async fn api_engines_storage_set(Json(body): Json<Value>) -> Json<Value> {
+    let root = body["root"].as_str().unwrap_or("").trim().to_string();
+    Json(install::set_root(&root))
+}
+
+async fn api_install(Json(body): Json<Value>) -> Json<Value> {
+    let engine = body["engine"].as_str().unwrap_or("").to_string();
+    let file = body["file"].as_str().unwrap_or("").to_string();
+    if engine.is_empty() || file.is_empty() { return Json(json!({"ok": false, "say": "缺 engine/file"})); }
+    install::queued(&engine);
+    let (e2, f2) = (engine.clone(), file.clone());
+    tokio::task::spawn_blocking(move || { install::install(&e2, &f2); });
+    Json(json!({"ok": true, "started": true, "say": "已开始安装"}))
+}
+
+async fn api_install_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    Json(install::status(q.get("id").map(|s| s.as_str()).unwrap_or("")))
+}
+
+
+// ---------------------------------------------------------------- 会话 / 工作区
+async fn api_sessions() -> Json<Value> { Json(sessions::list_view()) }
+async fn api_session_create(Json(b): Json<Value>) -> Json<Value> {
+    Json(sessions::create(b["title"].as_str().unwrap_or(""), b["workspace"].as_str().unwrap_or(""), b["model"].as_str().unwrap_or("")))
+}
+async fn api_session_get(AxPath(id): AxPath<String>) -> Json<Value> {
+    match sessions::get(&id) {
+        Some(s) => Json(json!({"ok": true, "session": s})),
+        None => Json(json!({"ok": false, "say": "没有这个会话"})),
+    }
+}
+async fn api_session_update(AxPath(id): AxPath<String>, Json(b): Json<Value>) -> Json<Value> {
+    Json(sessions::update(&id, &b))
+}
+async fn api_session_delete(AxPath(id): AxPath<String>) -> Json<Value> { Json(sessions::delete(&id)) }
+
+async fn api_installed(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    Json(install::list_installed(q.get("engine").map(|s| s.as_str()).unwrap_or("")))
+}
+
+async fn api_instances(State(app): State<Arc<App>>) -> Json<Value> {
+    let list = app.instances.lock().await.clone();
+    let mut out = vec![];
+    for m in list {
+        let h = if m.url.is_empty() { json!({"status": "unset"}) } else { health_of(&m.url).await };
+        let alive = h["status"].as_str().map(|s| s == "ok").unwrap_or(false)
+            || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.push(json!({
+            "id": m.id, "name": m.name, "engine": m.engine, "url": m.url, "model": m.model_file,
+            "port": m.port, "ctx": m.ctx, "maxTokens": m.max_tokens, "gpu": m.gpu, "gpu_mode": m.gpu_mode,
+            "kv": m.kv, "ncmoe": m.ncmoe, "batch": m.batch, "ubatch": m.ubatch, "threads": m.threads,
+            "flash_attn": m.flash_attn, "thinking": m.thinking, "vision": m.vision,
+            "resident_gib": m.resident_gib, "ram_keep_gib": m.ram_keep_gib,
+            "alive": alive, "health": h,
+        }));
+    }
+    Json(json!({"ok": true, "instances": out}))
+}
+
+async fn api_instances_save(State(app): State<Arc<App>>, Json(mut body): Json<Instance>) -> Json<Value> {
+    if body.id.is_empty() { return Json(json!({"ok": false, "say": "缺少 id"})); }
+    let mut list = app.instances.lock().await;
+    if let Some(pos) = list.iter().position(|x| x.id == body.id) {
+        list[pos] = body.clone();
+    } else {
+        list.push(body.clone());
+    }
+    let res = save_instances(&list);
+    Json(json!({"ok": res.is_ok(), "instance": body}))
+}
+
+async fn api_instance_delete(State(app): State<Arc<App>>, AxPath(id): AxPath<String>,
+                             Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let purge = q.get("purge").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let mut list = app.instances.lock().await;
+    let Some(pos) = list.iter().position(|x| x.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个实例"}));
+    };
+    let removed = list.remove(pos);
+    let saved = save_instances(&list);
+    drop(list);
+    let mut out = json!({"ok": saved.is_ok(), "id": id, "purged": false});
+    if purge && !removed.model_file.is_empty() {
+        let path = std::path::PathBuf::from(&removed.model_file);
+        if path.is_file() {
+            match std::fs::remove_file(&path) {
+                Ok(_) => { out["purged"] = json!(true); out["say"] = json!(format!("实例与模型文件都已删除：{}", path.display())); }
+                Err(e) => { out["say"] = json!(format!("实例已删，但文件删不掉：{e}")); }
+            }
+        } else if path.is_dir() {
+            match std::fs::remove_dir_all(&path) {
+                Ok(_) => { out["purged"] = json!(true); out["say"] = json!(format!("实例与模型目录都已删除：{}", path.display())); }
+                Err(e) => { out["say"] = json!(format!("实例已删，但目录删不掉：{e}")); }
+            }
+        } else {
+            out["say"] = json!(format!("实例已删；模型文件不存在：{}", path.display()));
+        }
+    } else if !removed.model_file.is_empty() {
+        out["say"] = json!(format!("实例已删，模型文件保留：{}", removed.model_file));
+    }
+    Json(out)
+}
+
+fn unit_for(id: &str) -> Option<String> {
+    let out = std::process::Command::new("systemctl").args(["--user","list-units","--type=service","--all","--no-legend","--plain"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut best: Option<String> = None;
+    for line in text.lines() {
+        let name = line.split_whitespace().next().unwrap_or("");
+        if !name.ends_with(".service") { continue; }
+        if name.contains(id) {
+            if name.starts_with("basalt-") || name.starts_with("llama") { return Some(name.to_string()); }
+            best.get_or_insert(name.to_string());
+        }
+    }
+    best
+}
+
+async fn api_start(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
+    let list = app.instances.lock().await.clone();
+    let Some(m) = list.into_iter().find(|x| x.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个实例"}));
+    };
+    if m.memory_table == "on" {
+        let info = tuner::engram_info(&m.model_file, &m.engine);
+        if info["present"].as_bool() != Some(true) && info["supported"].as_bool() == Some(true) {
+            return Json(json!({"ok": false,
+                "say": "参数要求启用记忆表，但模型包里没有；先下载/合并，或把「记忆表」改成自动"}));
+        }
+    }
+    // 已经在线就不用重复拉
+    if !m.url.is_empty() {
+        let h = health_of(&m.url).await;
+        if h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Json(json!({"ok": true, "say": "已经在运行", "url": m.url}));
+        }
+    }
+    if let Some(unit) = unit_for(&id) {
+        let _ = std::process::Command::new("systemctl").args(["--user","start",&unit]).status();
+        let url = if m.url.is_empty() { format!("http://127.0.0.1:{}", m.port) } else { m.url.clone() };
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let h = health_of(&url).await;
+            if h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Json(json!({"ok": true, "url": url, "unit": unit, "say": format!("已通过 systemd 拉起（{}）", unit)}));
+            }
+        }
+        return Json(json!({"ok": true, "url": url, "unit": unit, "say": format!("已执行 systemctl start {}，但 120 s 内没等到 /health", unit)}));
+    }
+    let (bin, args) = match engines::build(&m) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "say": e})),
+    };
+    {
+        let mut kids = app.children.lock().await;
+        if let Some(ch) = kids.get_mut(&id) {
+            match ch.try_wait() {
+                Ok(Some(_)) => { kids.remove(&id); }        // 已经退出的旧句柄，清掉重拉
+                Ok(None) => return Json(json!({"ok": true, "say": "已经在运行"})),
+                Err(_) => { kids.remove(&id); }
+            }
+        }
+    }
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&args);
+    // 显卡选择：gpu0 / gpu1 / dual → CUDA_VISIBLE_DEVICES
+    let g = m.gpu.to_lowercase();
+    let vis = if g.contains("dual") || g.contains("0,1") { Some("0,1".to_string()) }
+        else if g.contains("1") { Some("1".to_string()) }
+        else if g.contains("0") { Some("0".to_string()) }
+        else { None };
+    if let Some(v) = vis { cmd.env("CUDA_VISIBLE_DEVICES", v); }
+    if bin.contains("llama-prism") {
+        cmd.env("LD_LIBRARY_PATH", "/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64:/data/opt/llama-prism");
+    }
+    if bin.contains("/basalt") {
+        let cuda = "/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64";
+        let old = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        cmd.env("LD_LIBRARY_PATH", if old.is_empty() { cuda.to_string() } else { format!("{cuda}:{old}") });
+        let runp = moe_home().join("run");
+        let _ = std::fs::create_dir_all(&runp);
+        let logp = runp.join(format!("{id}.log")).to_string_lossy().to_string();
+        if let Ok(f) = std::fs::File::create(&logp) {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(Stdio::from(f)); cmd.stderr(Stdio::from(f2));
+            }
+        }
+    } else {
+        let runp = moe_home().join("run");
+        let _ = std::fs::create_dir_all(&runp);
+        let logp = runp.join(format!("{id}.log")).to_string_lossy().to_string();
+        if let Ok(f) = std::fs::File::create(&logp) {
+            if let Ok(f2) = f.try_clone() { cmd.stdout(Stdio::from(f)); cmd.stderr(Stdio::from(f2)); }
+            else { cmd.stdout(Stdio::null()).stderr(Stdio::null()); }
+        } else { cmd.stdout(Stdio::null()).stderr(Stdio::null()); }
+    }
+    match cmd.spawn() {
+        Ok(ch) => {
+            let pid = ch.id();
+            app.children.lock().await.insert(id.clone(), ch);
+            // 等就绪：URL 已知时轮询 /health，最多 180 s
+            let url = if m.url.is_empty() { format!("http://127.0.0.1:{}", if m.port == 0 { 8081 } else { m.port }) } else { m.url.clone() };
+            for _ in 0..90 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let h = health_of(&url).await;
+                if h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Json(json!({"ok": true, "pid": pid, "url": url, "cmdline": format!("{bin} {}", args.join(" "))}));
+                }
+            }
+            Json(json!({"ok": true, "pid": pid, "url": url, "say": "进程已拉起，但 180 s 内没等到 /health", "cmdline": format!("{bin} {}", args.join(" "))}))
+        }
+        Err(e) => Json(json!({"ok": false, "say": format!("启动失败：{e}"), "cmdline": format!("{bin} {}", args.join(" "))})),
+    }
+}
+
+async fn api_preview(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
+    let list = app.instances.lock().await.clone();
+    match list.into_iter().find(|x| x.id == id) {
+        Some(m) => Json(engines::preview(&m)),
+        None => Json(json!({"ok": false, "say": "没有这个实例"})),
+    }
+}
+
+async fn api_stop(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
+    let mut kids = app.children.lock().await;
+    if let Some(mut ch) = kids.remove(&id) {
+        let _ = ch.start_kill();
+        return Json(json!({"ok": true, "say": "已结束 MoeStrata 拉起的进程"}));
+    }
+    drop(kids);
+    if let Some(unit) = unit_for(&id) {
+        let st = std::process::Command::new("systemctl").args(["--user","stop",&unit]).status();
+        return Json(json!({"ok": st.map(|s| s.success()).unwrap_or(false),
+            "unit": unit, "say": format!("已通过 systemd 停止 {}", unit)}));
+    }
+    // 兜底：服务重启后子进程句柄会丢，但进程还在跑；按端口找 pid，并核对命令行属于这个实例
+    let list = app.instances.lock().await.clone();
+    let inst = list.iter().find(|x| x.id == id).cloned();
+    if let Some(m) = inst {
+        let port = if m.port == 0 { m.url.rsplit(':').next().and_then(|x| x.parse().ok()).unwrap_or(0) } else { m.port };
+        if port != 0 {
+            if let Ok(out) = std::process::Command::new("sh").arg("-c")
+                .arg(format!("ss -ltnpH 'sport = :{port}' 2>/dev/null")).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(pid) = text.split("pid=").nth(1).and_then(|x| x.split(',').next()).and_then(|x| x.parse::<i32>().ok()) {
+                    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ")).unwrap_or_default();
+                    let mine = (!m.model_file.is_empty() && cmd.contains(&m.model_file)) || cmd.contains(&id) || cmd.contains("basalt");
+                    if mine {
+                        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                        return Json(json!({"ok": true, "pid": pid, "say": format!("已结束占用 {port} 端口的进程（pid {pid}）") }));
+                    }
+                }
+            }
+        }
+    }
+    Json(json!({"ok": false, "say": "没找到这个实例的进程或 systemd 单元；它可能是手动启动的，请先告诉我是怎么起的"}))
+}
+
+/// 修改实例参数（只接受白名单字段）
+async fn api_patch_instance(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Json(body): Json<Value>) -> Json<Value> {
+    let mut list = app.instances.lock().await;
+    let Some(pos) = list.iter().position(|x| x.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个实例"}));
+    };
+    let m = &mut list[pos];
+    if let Some(v) = body["ctx"].as_u64() { m.ctx = v; }
+    if let Some(v) = body["max_tokens"].as_u64() { m.max_tokens = v; }
+    if let Some(v) = body["kv"].as_str() { m.kv = v.to_string(); }
+    if let Some(v) = body["gpu"].as_str() { m.gpu = v.to_string(); }
+    if let Some(v) = body["gpu_mode"].as_str() { m.gpu_mode = v.to_string(); }
+    if let Some(v) = body["ncmoe"].as_i64() { m.ncmoe = v; }
+    if let Some(v) = body["batch"].as_u64() { m.batch = v; }
+    if let Some(v) = body["ubatch"].as_u64() { m.ubatch = v; }
+    if let Some(v) = body["threads"].as_u64() { m.threads = v; }
+    if let Some(v) = body["flash_attn"].as_bool() { m.flash_attn = v; }
+    if let Some(v) = body["thinking"].as_bool() { m.thinking = v; }
+    if let Some(v) = body["vision"].as_str() { m.vision = v.to_string(); }
+    if let Some(v) = body["memory_table"].as_str() { m.memory_table = v.to_string(); }
+    if let Some(v) = body["resident_gib"].as_u64() { m.resident_gib = v; }
+    if let Some(v) = body["ram_keep_gib"].as_u64() { m.ram_keep_gib = v; }
+    if let Some(v) = body["name"].as_str() { m.name = v.to_string(); }
+    if let Some(v) = body["model_file"].as_str() { m.model_file = v.to_string(); }
+    if let Some(v) = body["url"].as_str() { m.url = v.to_string(); }
+    if let Some(v) = body["port"].as_u64() { m.port = v as u16; }
+    if let Some(arr) = body["extra"].as_array() {
+        m.extra = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+    }
+    let out = list[pos].clone();
+    let saved = save_instances(&list);
+    drop(list);
+    Json(json!({"ok": saved.is_ok(), "instance": out, "say": if saved.is_ok() { "参数已保存，重启后生效" } else { "写入失败" }}))
+}
+
+// ---------------------------------------------------------------- market
+#[derive(Deserialize)]
+struct MarketQ {
+    #[serde(default)] source: String,
+    #[serde(default)] q: String,
+    #[serde(default)] kind: String,
+    #[serde(default)] vendor: String,
+    #[serde(default)] author: String,
+    #[serde(default)] sort: String,
+    #[serde(default)] page: u32,
+    #[serde(default)] mirror: bool,
+}
+
+fn classify(m: &Value) -> &'static str {
+    let pipe = m["pipeline_tag"].as_str().unwrap_or("");
+    let tags: Vec<&str> = m["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).collect()).unwrap_or_default();
+    let has = |k: &str| tags.iter().any(|t| *t == k) || pipe == k;
+    if has("lora") { return "lora"; }
+    if has("text-to-video") || has("image-to-video") { return "main_video"; }
+    if has("text-to-image") { return "main_image"; }
+    if has("audio") || has("text-to-speech") || has("automatic-speech-recognition") { return "audio"; }
+    if has("feature-extraction") || has("sentence-similarity") { return "encoder"; }
+    if has("image-text-to-text") || has("image-to-text") { return "vision_eye"; }
+    if has("text-generation") { return "reason_text"; }
+    ""
+}
+
+fn row_of(m: &Value) -> Value {
+    let id = m["modelId"].as_str().unwrap_or("");
+    let author = id.split('/').next().unwrap_or("");
+    let name = id.split('/').last().unwrap_or(id);
+    json!({
+        "id": id,
+        "name": name,
+        "author": author,
+        "kind": classify(m),
+        "downloads": m["downloads"].as_u64().unwrap_or(0),
+        "likes": m["likes"].as_u64().unwrap_or(0),
+        "updated": m["lastModified"].as_str().unwrap_or(""),
+        "quantized": m["tags"].as_array().map(|a| a.iter().any(|t| t.as_str() == Some("gguf"))).unwrap_or(false),
+        "gated": m["gated"].as_bool().unwrap_or(false) || m["gated"].as_str().map(|s| s != "false").unwrap_or(false),
+    })
+}
+
+async fn hf_get(url: &str) -> Option<Value> {
+    let c = client();
+    let r = c.get(url).header("User-Agent", "MoeStrata/0.1").send().await.ok()?;
+    if !r.status().is_success() { return None; }
+    r.json::<Value>().await.ok()
+}
+
+async fn market_browse(q: &MarketQ) -> Value {
+    let sort = match q.sort.as_str() { "new" => "lastModified", "likes" => "likes", _ => "downloads" };
+    let kinds = ["all", ""];
+    let mut search = q.q.clone();
+    if !q.vendor.is_empty() { search = format!("{} {}", search, q.vendor); }
+    if !q.author.is_empty() { search = format!("{} {}", search, q.author); }
+    let url = format!("https://huggingface.co/api/models?search={}&sort={}&direction=-1&limit=60",
+                      urlencoding(search.trim()), sort);
+    let arr = hf_get(&url).await.unwrap_or_else(|| json!([]));
+    let mut items: Vec<Value> = arr.as_array().map(|a| a.iter().map(row_of).collect()).unwrap_or_default();
+    if q.kind != "" && q.kind != "all" { items.retain(|x| x["kind"] == q.kind.as_str()); }
+    if !q.vendor.is_empty() {
+        let v = q.vendor.to_lowercase();
+        items.retain(|x| x["author"].as_str().unwrap_or("").to_lowercase() == v);
+    }
+    if !q.author.is_empty() {
+        let a = q.author.to_lowercase();
+        items.retain(|x| x["author"].as_str().unwrap_or("").to_lowercase() == a);
+    }
+    let _ = kinds;
+    let page = q.page.max(1) as usize;
+    let per = 24usize;
+    let start = (page - 1) * per;
+    let slice: Vec<Value> = items.iter().skip(start).take(per).cloned().collect();
+    let mut merged = slice;
+    let mut extra = json!({});
+    let src = q.source.as_str();
+    if src == "github" || src.is_empty() || src == "all" {
+        let gh = market_github(&q.q, page as u32).await;
+        if src == "github" { merged = gh; } else { merged.extend(gh); }
+    }
+    if src == "modelscope" || src == "all" {
+        let ms = market_modelscope(&q.q, page as u32).await;
+        if src == "modelscope" { merged = ms["items"].as_array().cloned().unwrap_or_default(); }
+        else { merged.extend(ms["items"].as_array().cloned().unwrap_or_default()); }
+        if ms["need_token"].as_bool().unwrap_or(false) { extra = json!({"need_token": true, "say": ms["say"]}); }
+    }
+    json!({"ok": true, "items": merged, "page": page, "total_hint": merged.len(),
+           "source": src, "notice": extra,
+           "pins": if page <= 1 { market_pins() } else { json!([]) }})
+}
+
+async fn market_feed() -> Value {
+    let url = "https://huggingface.co/api/models?author=Qwen&sort=createdAt&direction=-1&limit=6";
+    let arr = hf_get(url).await.unwrap_or_else(|| json!([]));
+    let items: Vec<Value> = arr.as_array().map(|a| a.iter().map(row_of).collect()).unwrap_or_default();
+    json!({"ok": true, "items": items})
+}
+
+fn gb(bytes: u64) -> f64 { bytes as f64 / 1024.0 / 1024.0 / 1024.0 }
+
+async fn market_detail(id: &str) -> Value {
+    let url = format!("https://huggingface.co/api/models/{id}?blobs=true");
+    let Some(m) = hf_get(&url).await else {
+        return json!({"ok": false, "say": "仓库没答话"});
+    };
+    let mut row = row_of(&json!({
+        "modelId": m["id"].as_str().unwrap_or(id),
+        "downloads": m["downloads"], "likes": m["likes"],
+        "lastModified": m["lastModified"], "tags": m["tags"],
+        "pipeline_tag": m["pipeline_tag"], "gated": m["gated"],
+    }));
+    let mut quants = vec![];
+    let mut files: Vec<Value> = vec![];
+    if let Some(sibs) = m["siblings"].as_array() {
+        for f in sibs {
+            let name = f["rfilename"].as_str().unwrap_or("");
+            let size = f["size"].as_u64().unwrap_or(0);
+            let low = name.to_lowercase();
+            if size == 0 { continue; }
+            files.push(json!({"name": name, "bytes": size, "gb": gb(size)}));
+            if !low.contains("gguf") && !low.contains(".ninfer") && !low.contains(".basalt") { continue; }
+            quants.push(json!({"name": name, "file": name, "bytes": size, "gb": gb(size)}));
+        }
+    }
+    quants.sort_by(|a, b| a["bytes"].as_u64().cmp(&b["bytes"].as_u64()));
+    quants.truncate(12);
+    files.sort_by(|a, b| b["bytes"].as_u64().cmp(&a["bytes"].as_u64()));
+    files.truncate(40);
+    row["files"] = json!(files);
+    row["quants"] = json!(quants);
+    row["vlm"] = json!(m["pipeline_tag"] == "image-text-to-text");
+    row["note"] = json!(m["cardData"]["model_name"].as_str().unwrap_or(""));
+    row["sites"] = json!({"modelscope": false, "github": ""});
+    json!({"ok": true, "item": row})
+}
+
+fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b { b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+                  b' ' => out.push('+'),
+                  _ => out.push_str(&format!("%{:02X}", b)) }
+    }
+    out
+}
+
+
+async fn market_github(q: &str, page: u32) -> Vec<Value> {
+    // 没有关键词时给 GitHub 一份默认的 AI/模型开源项目列表，而不是空白
+    let q = if q.trim().is_empty() { "topic:llm" } else { q };
+    let url = format!("https://api.github.com/search/repositories?q={}&sort=stars&order=desc&per_page=12&page={}",
+        urlencoding(q), page);
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(10))
+        .user_agent("MoeStrata/0.3").build().unwrap();
+    let Ok(r) = cli.get(&url).header("Accept", "application/vnd.github+json").send().await else { return vec![] };
+    let Ok(j) = r.json::<Value>().await else { return vec![] };
+    j["items"].as_array().cloned().unwrap_or_default().into_iter().map(|it| {
+        let full = it["full_name"].as_str().unwrap_or("");
+        json!({"id": full, "name": full.split('/').last().unwrap_or(full),
+            "author": full.split('/').next().unwrap_or(""),
+            "source": "github", "kind": "repo",
+            "downloads": it["stargazers_count"].as_u64().unwrap_or(0),
+            "likes": it["forks_count"].as_u64().unwrap_or(0),
+            "updated": it["pushed_at"].as_str().unwrap_or(""),
+            "desc": it["description"].as_str().unwrap_or(""),
+            "lang": it["language"].as_str().unwrap_or(""),
+            "url": it["html_url"].as_str().unwrap_or("")})
+    }).collect()
+}
+
+fn ms_token() -> String {
+    std::fs::read_to_string(paths::config("modelscope.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["token"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn ms_cookie() -> String {
+    std::fs::read_to_string(paths::config("modelscope.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["cookie"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+async fn api_ms_token(Json(body): Json<Value>) -> Json<Value> {
+    let tok = body["token"].as_str().unwrap_or("").to_string();
+    let p = paths::config("modelscope.json"); let p = p.to_string_lossy().to_string();
+    let mut old: Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    if let Some(c) = body["cookie"].as_str() { old["cookie"] = json!(c); }
+    if body.get("token").is_some() { old["token"] = json!(tok); }
+    if let Some(d) = std::path::Path::new(&p).parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, old.to_string());
+    Json(json!({"ok": true, "say": if tok.is_empty() { "已清空魔搭 token" } else { "已保存魔搭 token" }}))
+}
+
+async fn api_ms_token_get() -> Json<Value> {
+    let t = ms_token();
+    Json(json!({"ok": true, "has_token": !t.is_empty(), "len": t.len()}))
+}
+
+/// 给 HF 仓库文件找可用源。优先级：魔搭 > HuggingFace > hf-mirror。
+async fn hf_sources(repo: &str, file: &str) -> Vec<(String, String)> {
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().unwrap();
+    let enc = |x: &str| urlencoding(x);
+    let cands = vec![
+        ("modelscope".to_string(), format!("https://modelscope.cn/models/{repo}/resolve/main/{}", enc(file)), 3),
+        ("modelscope".to_string(), format!("https://modelscope.cn/models/{repo}/resolve/master/{}", enc(file)), 3),
+        ("hf-mirror".to_string(), format!("https://hf-mirror.com/{repo}/resolve/main/{}", enc(file)), 2),
+        ("huggingface".to_string(), format!("https://huggingface.co/{repo}/resolve/main/{}", enc(file)), 1),
+    ];
+    let mut ok: Vec<(i32, String, String)> = vec![];
+    for (name, url, rank) in cands {
+        let r = cli.get(&url).header("Range", "bytes=0-0").send().await;
+        if let Ok(resp) = r {
+            if !(resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT) { continue; }
+            let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+            if ct.contains("text/html") || ct.contains("application/json") { continue; }
+            let len = resp.headers().get("content-range").and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next().and_then(|x| x.parse::<u64>().ok()))
+                .or_else(|| resp.headers().get("content-length").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())).unwrap_or(0);
+            if len == 0 { continue; }
+            ok.push((rank, name, url));
+        }
+    }
+    ok.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<(String, String)> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for (_, n, u) in ok { if seen.insert(n.clone()) { out.push((n, u)); } }
+    out
+}
+
+async fn api_model_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let repo = body["repo"].as_str().unwrap_or("").to_string();
+    let file = body["file"].as_str().unwrap_or("").to_string();
+    if repo.is_empty() || file.is_empty() { return Json(json!({"ok": false, "say": "缺 repo/file"})); }
+    let srcs = hf_sources(&repo, &file).await;
+    if srcs.is_empty() { return Json(json!({"ok": false, "say": "找不到可用下载源（大小校验不一致或无权限）"})); }
+    let best = srcs[0].clone();
+    let id = assets::start(app.jobs.clone(), "models".into(), file.clone(), best.1.clone()).await;
+    Json(json!({"ok": true, "id": id, "source": best.0, "url": best.1,
+        "sources": srcs.iter().map(|(n,_)| n.clone()).collect::<Vec<_>>(),
+        "say": format!("已开始下载（源：{}）", best.0)}))
+}
+
+async fn market_modelscope(q: &str, page: u32) -> Value {
+    // ModelScope 的公开 OpenAPI（无需登录）：/openapi/v1/models
+    let url = format!(
+        "https://modelscope.cn/openapi/v1/models?page_size=12&page_number={}&sort=downloads&search={}",
+        page.max(1), urlencoding(q));
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15))
+        .user_agent("MoeStrata/0.4").build().unwrap();
+    let mut rb = cli.get(&url);
+    let tok = ms_token();
+    if !tok.is_empty() { rb = rb.header("Authorization", format!("Bearer {tok}")); }
+    let Ok(r) = rb.send().await else { return json!({"ok": false, "items": [], "say": "魔搭没答话"}); };
+    let j: Value = r.json().await.unwrap_or(json!({}));
+    if j["success"].as_bool() == Some(false) {
+        return json!({"ok": false, "items": [], "say": j["message"].as_str().unwrap_or("魔搭拒绝请求")});
+    }
+    let arr = j["data"]["models"].as_array().cloned().unwrap_or_default();
+    let items: Vec<Value> = arr.into_iter().map(|m| {
+        let id = m["id"].as_str().unwrap_or("").to_string();
+        let author = id.split('/').next().unwrap_or("").to_string();
+        let name = m["display_name"].as_str().filter(|x| !x.is_empty())
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| id.split('/').last().unwrap_or(&id).to_string());
+        let tasks: Vec<String> = m["tasks"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        let has = |k: &str| tasks.iter().any(|t| t == k);
+        let kind = if has("text-to-image") { "main_image" }
+            else if has("text-to-video") || has("image-to-video") { "main_video" }
+            else if has("image-text-to-text") || has("image-to-text") { "vision_eye" }
+            else if has("text-generation") { "reason_text" }
+            else if has("automatic-speech-recognition") || has("text-to-speech") { "audio" }
+            else { "" };
+        json!({
+            "id": id, "name": name, "author": author, "source": "modelscope", "kind": kind,
+            "downloads": m["downloads"].as_u64().unwrap_or(0),
+            "likes": m["likes"].as_u64().unwrap_or(0),
+            "updated": m["last_modified"].as_str().unwrap_or(""),
+            "desc": m["description"].as_str().unwrap_or(""),
+            "license": m["license"].as_str().unwrap_or(""),
+            "quantized": false, "gated": false,
+            "url": format!("https://modelscope.cn/models/{id}")
+        })
+    }).collect();
+    json!({"ok": true, "items": items, "need_token": false})
+}
+
+
+fn walk_models(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, u64, u64)>) {
+    if depth == 0 { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() { walk_models(&p, depth - 1, out); continue; }
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        let model = n.ends_with(".basalt") || n.ends_with(".gguf") || n.ends_with(".ninfer");
+        if !model || n.contains("mmproj") || n.contains("draft") || n.contains("-mtp") { continue; }
+        let md = e.metadata().ok();
+        let bytes = md.as_ref().map(|m| m.len()).unwrap_or(0);
+        if bytes < 4 * 1024 * 1024 { continue; }
+        let mt = md.and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        out.push((p.to_string_lossy().to_string(), bytes, mt));
+    }
+}
+
+async fn api_recent_models(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut found: Vec<(String, u64, u64)> = vec![];
+    let roots = [
+        crate::storage::models_dir().join("downloads"),
+        PathBuf::from("/data/models-basalt"),
+        PathBuf::from("/data/models-gguf"),
+    ];
+    for r in roots { walk_models(&r, 3, &mut found); }
+    found.sort_by(|a, b| b.2.cmp(&a.2));
+    let insts = app.instances.lock().await.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut items = vec![];
+    for (path, bytes, mt) in found {
+        if !seen.insert(path.clone()) { continue; }
+        let reg = insts.iter().find(|x| x.model_file == path).map(|x| x.id.clone());
+        items.push(json!({
+            "name": std::path::Path::new(&path).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+            "path": path, "bytes": bytes, "mtime": mt,
+            "registered": reg.clone().unwrap_or_default()
+        }));
+        if items.len() >= 12 { break; }
+    }
+    Json(json!({"ok": true, "items": items}))
+}
+
+async fn api_market_readme(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").cloned().unwrap_or_default();
+    if id.is_empty() { return Json(json!({"ok": false, "say": "缺 id"})); }
+    let src = q.get("source").map(|s| s.as_str()).unwrap_or("hf");
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+    if src == "modelscope" {
+        let tok = ms_token();
+        let url = format!("https://modelscope.cn/api/v1/models/{id}/repo?Revision=master&FilePath=README.md");
+        let mut r = cli.get(&url);
+        if !tok.is_empty() { r = r.header("Authorization", format!("Bearer {tok}")); }
+        if let Ok(resp) = r.send().await {
+            if let Ok(t) = resp.text().await {
+                return Json(json!({"ok": true, "md": t, "source": "modelscope"}));
+            }
+        }
+        return Json(json!({"ok": false, "say": "魔搭没返回 README"}));
+    }
+    let url = format!("https://huggingface.co/{id}/raw/main/README.md");
+    match cli.get(&url).send().await {
+        Ok(r) if r.status().is_success() => {
+            let t = r.text().await.unwrap_or_default();
+            Json(json!({"ok": true, "md": t, "source": "hf"}))
+        }
+        _ => Json(json!({"ok": false, "say": "这个仓库没有 README.md"})),
+    }
+}
+
+async fn api_translate(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let text = body["text"].as_str().unwrap_or("").to_string();
+    let to = body["to"].as_str().unwrap_or("zh").to_string();
+    if text.trim().is_empty() { return Json(json!({"ok": false, "say": "没有要翻译的内容"})); }
+    let lang = match to.as_str() {
+        "zh" => "Simplified Chinese", "en" => "English", "hi" => "Hindi", "es" => "Spanish",
+        "ar" => "Arabic", "fr" => "French", "ru" => "Russian", "bn" => "Bengali",
+        "pt" => "Portuguese", "de" => "German", _ => "Simplified Chinese",
+    };
+    let list = app.instances.lock().await.clone();
+    let Some(inst) = list.into_iter().find(|m| !m.url.is_empty()) else {
+        return Json(json!({"ok": false, "say": "没有可用实例来翻译"}));
+    };
+    let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().unwrap();
+    let mut out = String::new();
+    // 分块翻译，避免长 README 超上下文
+    let chars: Vec<char> = text.chars().collect();
+    let chunks: Vec<String> = chars.chunks(3000).map(|c| c.iter().collect()).collect();
+    for (i, ch) in chunks.iter().enumerate() {
+        let prompt = format!("把下面的 Markdown 文档翻译成{lang}，保留 Markdown 结构、代码块、链接与图片地址不变，只输出译文：\n\n{ch}");
+        let body = json!({"model": served, "stream": false, "max_tokens": 4096,
+            "messages": [{"role": "user", "content": prompt}]});
+        let resp = cli.post(format!("{}/v1/chat/completions", inst.url.trim_end_matches('/')))
+            .json(&body).send().await;
+        match resp {
+            Ok(r) => {
+                let j: Value = r.json().await.unwrap_or(json!({}));
+                let c = j["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                if c.is_empty() { return Json(json!({"ok": false, "say": format!("第 {} 段翻译失败", i + 1)})); }
+                out.push_str(c);
+                if i + 1 < chunks.len() { out.push_str("\n\n"); }
+            }
+            Err(e) => return Json(json!({"ok": false, "say": e.to_string()})),
+        }
+    }
+    Json(json!({"ok": true, "text": out, "lang": to, "model": inst.id}))
+}
+
+fn market_pins() -> Value {
+    json!([
+        {"id":"WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3","name":"Ternary-Bonsai-2.5-27B PQ2_0 · NInfer v3",
+         "author":"WaveCut","kind":"reason_mm","size_gib":7.37,"file":"Ternary-Bonsai-2.5-27B-PQ2_0-ninfer-v3.ninfer",
+         "note":"NInfer-all 专用 pack（2.125 bit），自带 MTP 头 + 视觉塔；README 实测 3090 92.8 / MTP 189 tok/s",
+         "tags":["ninfer","ternary","mtp","vision","bonsai"]},
+        {"id":"WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3","name":"Ternary-Bonsai-2.5-27B PTQ1_0 · NInfer v3",
+         "author":"WaveCut","kind":"reason_mm","size_gib":6.17,"file":"Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer",
+         "note":"同模型的 PTQ1 形态：单请求无草稿更快、窗口更省显存；与 PQ2 二选一",
+         "tags":["ninfer","ternary","ptq1","bonsai"]}
+    ])
+}
+
+async fn api_market(Query(q): Query<MarketQ>) -> Json<Value> {
+    Json(market_browse(&q).await)
+}
+
+async fn api_market_feed() -> Json<Value> { Json(market_feed().await) }
+
+async fn api_market_detail(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").cloned().unwrap_or_default();
+    if id.is_empty() { return Json(json!({"ok": false, "say": "要指明哪个仓库"})); }
+    Json(market_detail(&id).await)
+}
+
+// ---------------------------------------------------------------- 记忆表目录（Engram/PLE）
+
+/// 已收录的记忆表：按模型厂商归类；只保留实际能列到公开文件的条目。
+/// 想加新厂商/新模型，往这里补一条即可（repos 按优先顺序探测）。
+fn memtable_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "qwen38-flash-next-ple",
+            "vendor": "qwen", "vendor_label": "阿里通义 Qwen",
+            "model": "Qwen3.8-Flash-Next", "kind": "ple", "prefix": "ple-table/", "match": ["qwen3.8"],
+            "repos": ["AxonZeta/Qwen3.8-Flash-Next-AZ-Focus-INT4"],
+            "note": "官方 PLE 表 33 个分片；basalt 重建时并入 per_layer_token_embd 段"
+        }),
+        json!({
+            "id": "deepseek-v41-engram",
+            "vendor": "deepseek", "vendor_label": "DeepSeek",
+            "model": "DeepSeek-V4.1-Flash", "kind": "engram", "prefix": "", "match": ["deepseek-v4.1", "deepseek41"],
+            "repos": ["deepseek-ai/DeepSeek-V4.1-Flash", "nvidia/DeepSeek-V4.1-Flash-1017-NVFP4",
+                      "jesdga/DeepSeek-V4.1-Flash-Basalt"],
+            "note": "Engram 表；目前随整套 checkpoint 分发，出现独立文件会自动收录"
+        }),
+        json!({
+            "id": "hy4-flash-engram",
+            "vendor": "tencent", "vendor_label": "腾讯混元 Hunyuan",
+            "model": "Hy4-flash", "kind": "engram", "prefix": "", "match": ["hy4"],
+            "repos": ["tencent/Hy4-flash", "jesdga/Hy4-flash-Basalt"],
+            "note": "Engram 表；目前随 basalt 包分发，出现独立文件会自动收录"
+        }),
+    ]
+}
+
+/// 解析一条目录条目：返回 (仓库, [(文件, 字节)])
+async fn memtable_files(entry: &Value) -> Option<(String, Vec<(String, u64)>)> {
+    let kind = entry["kind"].as_str().unwrap_or("engram");
+    let prefix = entry["prefix"].as_str().unwrap_or("").to_lowercase();
+    for repo in entry["repos"].as_array()? {
+        let Some(repo) = repo.as_str() else { continue };
+        let Some(v) = hf_model_json(repo).await else { continue };
+        let mut files: Vec<(String, u64)> = vec![];
+        for s in v["siblings"].as_array().cloned().unwrap_or_default() {
+            let f = s["rfilename"].as_str().unwrap_or("");
+            let fl = f.to_lowercase();
+            let want = if kind == "ple" {
+                !prefix.is_empty() && fl.starts_with(&prefix) && fl.ends_with(".safetensors")
+            } else {
+                fl.contains("engram") && (fl.ends_with(".safetensors") || fl.ends_with(".bin")
+                    || fl.ends_with(".gguf") || fl.ends_with(".pt"))
+            };
+            if !want { continue; }
+            let size = s["size"].as_u64().or_else(|| s["lfs"]["size"].as_u64()).unwrap_or(0);
+            files.push((f.to_string(), size));
+        }
+        if !files.is_empty() {
+            files.sort();
+            return Some((repo.to_string(), files));
+        }
+    }
+    None
+}
+
+async fn api_market_memtables(State(app): State<Arc<App>>) -> Json<Value> {
+    // 各厂商仓库并行探测，避免串行等 401/无文件仓库
+    let entries = memtable_catalog();
+    let futs: Vec<_> = entries.into_iter().map(|e| async move {
+        let got = memtable_files(&e).await;
+        (e, got)
+    }).collect();
+    let mut items = vec![];
+    for (e, got) in futures_util::future::join_all(futs).await {
+        let Some((repo, files)) = got else { continue };
+        let bytes: u64 = files.iter().map(|(_, s)| *s).sum();
+        let hints: Vec<String> = e["match"].as_array().map(|a| a.iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
+        let inst = {
+            let list = app.instances.lock().await;
+            list.iter().find(|x| {
+                let f = x.model_file.to_lowercase();
+                hints.iter().any(|h| f.contains(h.as_str()))
+            }).cloned()
+        };
+        let installed = inst.as_ref().map(|x| {
+            tuner::engram_info(&x.model_file, &x.engine)["present"].as_bool() == Some(true)
+        }).unwrap_or(false);
+        items.push(json!({
+            "id": e["id"], "vendor": e["vendor"], "vendor_label": e["vendor_label"],
+            "model": e["model"], "kind": e["kind"], "note": e["note"],
+            "repo": repo, "files": files.len(), "bytes": bytes, "gib": gb(bytes),
+            "dest": memtable_dest_dir(&app, &e).await.display().to_string(),
+            "installed": installed,
+        }));
+    }
+    let dir = storage::models_dir().join("memtables");
+    Json(json!({"ok": true, "items": items, "dir": dir.display().to_string()}))
+}
+
+/// 记忆表默认落到「模型目录」：本地有对应实例就放它的 engram-dl，否则放模型盘的 memtables。
+async fn memtable_dest_dir(app: &Arc<App>, entry: &Value) -> PathBuf {
+    let hints: Vec<String> = entry["match"].as_array().map(|a| a.iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
+    let parent = {
+        let list = app.instances.lock().await;
+        list.iter().find(|x| {
+            let f = x.model_file.to_lowercase();
+            hints.iter().any(|h| f.contains(h.as_str()))
+        }).and_then(|x| std::path::Path::new(&x.model_file).parent().map(|p| p.to_path_buf()))
+    };
+    if let Some(p) = parent { return p.join("engram-dl"); }
+    storage::models_dir().join("memtables")
+        .join(entry["vendor"].as_str().unwrap_or("other"))
+        .join(entry["id"].as_str().unwrap_or("table"))
+}
+
+async fn run_memtable_download(app: Arc<App>, key: String, entry: Value) {
+    let Some((repo, files)) = memtable_files(&entry).await else {
+        tune_set(&app, &key, json!({"phase":"failed","say":"没有可下载的记忆表文件"})).await;
+        return;
+    };
+    let dir = memtable_dest_dir(&app, &entry).await;
+    let table_id = entry["id"].as_str().unwrap_or("memtable");
+    let label = format!("{} · {}", entry["vendor_label"].as_str().unwrap_or(""),
+        entry["model"].as_str().unwrap_or(""));
+    let total_bytes: u64 = files.iter().map(|(_, s)| *s).sum();
+    let n = files.len();
+    tune_set(&app, &key, json!({
+        "total": n, "bytes_total": total_bytes, "dir": dir.display().to_string(),
+        "model": entry["model"], "kind": entry["kind"]
+    })).await;
+    tune_ev(&app, &key, Some("下载记忆表".into()),
+        format!("{} · {} 个分片（{}），存到 {}", label, n, fmt_bytes(total_bytes), dir.display())).await;
+    let (ok, got) = run_mem_shards(&app, &key, table_id, &label, &repo, &files, &dir).await;
+    let say = format!("记忆表分片就绪：{}/{}，{}，位于 {}", ok, n, fmt_bytes(got), dir.display());
+    tune_ev(&app, &key, Some("完成".into()), say.clone()).await;
+    tune_set(&app, &key, json!({"phase":"done","say":say})).await;
+}
+
+async fn api_market_memtable_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let Some(entry) = memtable_catalog().into_iter().find(|e| e["id"] == id.clone()) else {
+        return Json(json!({"ok":false,"say":"目录里没有这条记忆表"}));
+    };
+    let key = format!("memtable:{id}");
+    {
+        let mut m = app.tune.lock().await;
+        if m.get(&key).and_then(|v| v["phase"].as_str()) == Some("running") {
+            return Json(json!({"ok":true,"already":true}));
+        }
+        m.insert(key.clone(), json!({"phase":"running","done":0,"total":0,"bytes":0,"bytes_total":0,
+            "current":"准备中","started":unix_secs(),"log":[]}));
+    }
+    let app2 = app.clone();
+    let key2 = key.clone();
+    tokio::spawn(async move { run_memtable_download(app2, key2, entry).await; });
+    Json(json!({"ok":true,"started":true}))
+}
+
+async fn api_market_memtable_status(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let key = format!("memtable:{}", q.get("id").cloned().unwrap_or_default());
+    Json(app.tune.lock().await.get(&key).cloned().unwrap_or(json!({"phase":"idle"})))
+}
+
+
+// ---------------------------------------------------------------- 网关：/v1 统一入口
+use sha2::{Digest, Sha256};
+use tokio_stream::wrappers::ReceiverStream;
+
+/// 模型名 → 实例。先按 id，再按引擎实际加载的模型名。
+async fn pick_instance(app: &App, wanted: &str) -> Option<Instance> {
+    let list = app.instances.lock().await.clone();
+    if let Some(m) = list.iter().find(|x| x.id == wanted || x.name == wanted) {
+        return Some(m.clone());
+    }
+    for m in list.iter() {
+        if m.url.is_empty() { continue; }
+        if let Some(served) = served_model(&m.url).await {
+            if served == wanted { return Some(m.clone()); }
+        }
+    }
+    list.into_iter().next()
+}
+
+fn cache_key(body: &Value, headers: &HeaderMap) -> String {
+    for h in ["x-session-id", "x-conversation-id", "x-thread-id"] {
+        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
+            if !v.is_empty() { return v.chars().take(120).collect(); }
+        }
+    }
+    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+    let head = json!([msgs.get(0), msgs.get(1)]);
+    let mut h = Sha256::new();
+    h.update(head.to_string().as_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("ms-{}", &hex[..24])
+}
+
+async fn api_v1_models(State(app): State<Arc<App>>) -> Json<Value> {
+    let list = app.instances.lock().await.clone();
+    let mut data = vec![];
+    for m in list.into_iter() {
+        let alive = if m.url.is_empty() { false } else {
+            let h = health_of(&m.url).await;
+            h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false)
+        };
+        data.push(json!({"id": m.id, "object": "model", "owned_by": "moestrata",
+                         "name": m.name, "engine": m.engine, "alive": alive, "port": m.port}));
+    }
+    Json(json!({"object": "list", "data": data}))
+}
+
+async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
+    let wanted = body["model"].as_str().unwrap_or("").to_string();
+    let Some(inst) = pick_instance(&app, &wanted).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
+    };
+    if inst.url.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "实例没有地址"}))).into_response();
+    }
+    let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
+    body["model"] = json!(served);
+    if body.get("prompt_cache_key").is_none() {
+        body["prompt_cache_key"] = json!(cache_key(&body, &headers));
+    }
+
+    let url = format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'));
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
+    let resp = match cli.post(&url).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return (code, Json(json!({"error": text}))).into_response();
+    }
+
+    stream_out(resp, 12).await
+}
+
+async fn stream_out(resp: reqwest::Response, keepalive_s: u64) -> Response {
+    // 原样转发；首个正文块到达前，每 keepalive_s 秒补一条 SSE 注释保活。
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
+    let mut up = resp.bytes_stream();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(keepalive_s));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut saw = false;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if !saw {
+                        if tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await.is_err() { break; }
+                    }
+                }
+                chunk = up.next() => match chunk {
+                    Some(Ok(b)) => {
+                        if !saw && (b.windows(9).any(|w| w == b"\"content\"") || b.windows(12).any(|w| w == b"\"tool_calls\"")) { saw = true; }
+                        if tx.send(Ok(b)).await.is_err() { break; }
+                    }
+                    Some(Err(e)) => { let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))).await; break; }
+                    None => break,
+                }
+            }
+        }
+    });
+    let body_stream = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body_stream)
+        .unwrap()
+}
+
+
+/// 把 MoeStrata 作为一个 DSH provider 写进 cordis.patch.yml（带备份，幂等）。
+async fn api_dsh_apply() -> Json<Value> {
+    let path = std::env::var("MOESTRATA_DSH_PATCH").unwrap_or_else(|_| {
+        format!("{}/.dsh/profiles/desktop/cordis.patch.yml", std::env::var("HOME").unwrap_or_default())
+    });
+    let p = PathBuf::from(&path);
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Json(json!({"ok": false, "say": format!("读不到 {path}")}));
+    };
+    let _ = std::fs::write(format!("{path}.bak-moestrata"), &text);
+    let mut doc: serde_yaml::Value = match serde_yaml::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({"ok": false, "say": format!("YAML 解析失败：{e}")})),
+    };
+    // patch 是一个顶层数组：既有 id 定向条目，也有 {insert: [...]} 包一层
+    let mut done = false;
+    fn visit(entries: &mut serde_yaml::Sequence) -> bool {
+        for e in entries.iter_mut() {
+            if let Some(inner) = e.get_mut("insert").and_then(|v| v.as_sequence_mut()) {
+                if visit(inner) { return true; }
+                continue;
+            }
+            if e.get("id").and_then(|v| v.as_str()) != Some("llm-pi-ai") { continue; }
+            let Some(cfg) = e.get_mut("config").and_then(|c| c.as_mapping_mut()) else { continue };
+            let provs = cfg.entry(serde_yaml::Value::String("providers".into()))
+                .or_insert(serde_yaml::Value::Mapping(Default::default()));
+            let Some(map) = provs.as_mapping_mut() else { continue };
+            let entry: serde_yaml::Value = serde_yaml::from_str(
+"baseURL: http://127.0.0.1:8788/v1
+apiKey: local-moestrata
+models:
+  - id: qwen38-nvfp4
+    name: Qwen3.8-Flash-Next NVFP4 · MoeStrata
+    contextWindow: 327680
+    maxTokens: 65536
+    reasoningEfforts: {low: low, medium: medium, high: high, xhigh: xhigh}
+    input: [text, image]
+").unwrap();
+            map.insert(serde_yaml::Value::String("moestrata".into()), entry);
+            return true;
+        }
+        false
+    }
+    let mut doc2 = doc.clone();
+    if let Some(seq) = doc2.as_sequence_mut() { done = visit(seq); }
+    if !done {
+        if let Some(seq) = doc.get_mut("insert").and_then(|v| v.as_sequence_mut()) { done = visit(seq); }
+    }
+    if done { doc = doc2; }
+    if !done { return Json(json!({"ok": false, "say": "没找到 llm-pi-ai 条目"})); }
+    match serde_yaml::to_string(&doc) {
+        Ok(out) => match std::fs::write(&p, out) {
+            Ok(_) => Json(json!({"ok": true, "path": path, "note": "已写入，重启 DSH 生效；备份在 *.bak-moestrata"})),
+            Err(e) => Json(json!({"ok": false, "say": format!("写回失败：{e}")})),
+        },
+        Err(e) => Json(json!({"ok": false, "say": format!("序列化失败：{e}")})),
+    }
+}
+
+/// 生成 DSH 可用的 provider 片段（复制进 cordis.patch.yml 即可）。
+async fn api_dsh_provider() -> Json<Value> {
+    let yml = format!(
+"- id: llm-pi-ai\n  config:\n    providers:\n      moestrata:\n        baseURL: http://127.0.0.1:8788/v1\n        apiKey: local-moestrata\n        models:\n          - id: qwen38-nvfp4\n            name: Qwen3.8-Flash-Next NVFP4 · MoeStrata\n            contextWindow: 327680\n            maxTokens: 65536\n            reasoningEfforts: {{low: low, medium: medium, high: high, xhigh: xhigh}}\n            input: [text, image]\n");
+    Json(json!({"ok": true, "yaml": yml,
+        "note": "把 providers 里这一段并进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 llm-pi-ai 条目，重启 DSH 生效"}))
+}
+
+// ---------------------------------------------------------------- chat (SSE 直通引擎)
+#[derive(Deserialize)]
+struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: String,
+                 messages: Vec<Value>, #[serde(default)] stream: bool,
+                 #[serde(default)] advanced: bool,
+                 #[serde(default)] max_tokens: Option<u64> }
+
+async fn served_model(url: &str) -> Option<String> {
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
+    let v: Value = c.get(format!("{}/v1/models", url.trim_end_matches('/'))).send().await.ok()?.json().await.ok()?;
+    v["data"][0]["id"].as_str().map(|s| s.to_string())
+}
+
+
+/// 高级权限：只读文件 + MoeStrata 状态查询的工具
+fn agent_tools() -> Value {
+    json!([
+        {"type":"function","function":{"name":"fs_list","description":"列出目录内容（只读，限用户目录或 /data）",
+            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"fs_read","description":"读取文本文件（最多 64KB，只读）",
+            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}},
+        {"type":"function","function":{"name":"moe_status","description":"查询 MoeStrata 的实例、调优与记忆表状态",
+            "parameters":{"type":"object","properties":{}}}}
+    ])
+}
+
+fn agent_path_ok(p: &std::path::Path) -> bool {
+    let c = match p.canonicalize() { Ok(c) => c, Err(_) => return false };
+    let s = c.to_string_lossy();
+    let user_home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let in_home = !user_home.is_empty() && c.starts_with(&user_home);
+    let in_moe = c.starts_with(crate::paths::home());
+    (s.starts_with("/data/") || s == "/data" || in_home || in_moe)
+        && !s.contains("/.ssh") && !s.contains("/.gnupg") && !s.contains("/.config/")
+}
+
+async fn agent_exec(app: &Arc<App>, name: &str, args: &Value) -> Value {
+    match name {
+        "fs_list" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if path.is_empty() { return json!({"error":"缺 path"}); }
+            let p = std::path::Path::new(path);
+            if !agent_path_ok(p) { return json!({"error":"路径不在允许范围（用户目录或 /data）"}); }
+            let Ok(rd) = std::fs::read_dir(p) else { return json!({"error":"目录不存在或不可读"}); };
+            let mut items = vec![];
+            for e in rd.flatten().take(200) {
+                let md = e.metadata().ok();
+                items.push(json!({"name": e.file_name().to_string_lossy(),
+                    "dir": md.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    "bytes": md.map(|m| m.len()).unwrap_or(0)}));
+            }
+            json!({"path": path, "items": items, "count": items.len()})
+        }
+        "fs_read" => {
+            let path = args["path"].as_str().unwrap_or("");
+            let p = std::path::Path::new(path);
+            if !agent_path_ok(p) { return json!({"error":"路径不在允许范围（用户目录或 /data）"}); }
+            let Ok(md) = std::fs::metadata(p) else { return json!({"error":"文件不存在"}) };
+            if md.is_dir() { return json!({"error":"这是目录，用 fs_list"}); }
+            use std::io::Read;
+            let mut f = match std::fs::File::open(p) { Ok(f) => f, Err(e) => return json!({"error": e.to_string()}) };
+            let mut buf = vec![0u8; 65536];
+            let n = f.read(&mut buf).unwrap_or(0);
+            let bin = buf[..n].contains(&0);
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            json!({"path": path, "bytes": md.len(), "truncated": md.len() as usize > n,
+                "binary": bin, "content": if bin { String::new() } else { text }})
+        }
+        "moe_status" => {
+            let list = app.instances.lock().await.clone();
+            let insts: Vec<Value> = list.iter().map(|x| json!({
+                "id": x.id, "name": x.name, "engine": x.engine, "alive": !x.url.is_empty(),
+                "ctx": x.ctx, "kv": x.kv, "model_file": x.model_file,
+                "memory_table": x.memory_table,
+                "engram": tuner::engram_info(&x.model_file, &x.engine)
+            })).collect();
+            let tunes = app.tune.lock().await.clone();
+            let tuning: Vec<Value> = tunes.iter().map(|(k, v)| json!({"id": k, "phase": v["phase"], "current": v["current"], "done": v["done"], "total": v["total"]})).collect();
+            json!({"instances": insts, "tuning": tuning})
+        }
+        _ => json!({"error": format!("未知工具 {name}")}),
+    }
+}
+
+/// 高级权限的聊天：工具循环（只读），最后把工具痕迹与正文按 SSE 返回
+async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatReq) -> Response {
+    let system = "你是运行在用户本机 MoeStrata 中的模型。用户已授予高级权限（只读）：\n\
+        - 可用 fs_list / fs_read 读取用户目录与 /data 下的文件，重点是模型目录与下载目录；\n\
+        - 可用 moe_status 查询 MoeStrata 的实例、调优、记忆表状态；\n\
+        - 只能读，不能写文件、不能执行命令；不要臆造文件内容，查不到就直说。\n\
+        需要事实时先调用工具，再回答。";
+    let mut msgs: Vec<Value> = vec![json!({"role":"system","content":system})];
+    msgs.extend(req.messages.iter().cloned());
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap();
+    let mut events: Vec<Value> = vec![];
+    let mut content = String::new();
+    for _ in 0..5 {
+        let body = json!({"model": model, "messages": msgs, "tools": agent_tools(),
+            "tool_choice": "auto", "max_tokens": 2048, "stream": false});
+        let resp = match cli.post(format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'))).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        };
+        if !resp.status().is_success() {
+            let code = resp.status(); let text = resp.text().await.unwrap_or_default();
+            return (code, Json(json!({"error": format!("该模型可能不支持工具调用：{text}")}))).into_response();
+        }
+        let v: Value = resp.json().await.unwrap_or(json!({}));
+        let msg = v["choices"][0]["message"].clone();
+        if let Some(c) = msg["content"].as_str() { if !c.is_empty() { content.push_str(c); } }
+        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if calls.is_empty() { break; }
+        msgs.push(msg.clone());
+        for c in calls {
+            let name = c["function"]["name"].as_str().unwrap_or("");
+            let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+            let result = agent_exec(app, name, &args).await;
+            let summary = match name {
+                "fs_list" => format!("列出 {}", args["path"].as_str().unwrap_or("")),
+                "fs_read" => format!("读取 {}", args["path"].as_str().unwrap_or("")),
+                "moe_status" => "查询 MoeStrata 状态".to_string(),
+                _ => name.to_string(),
+            };
+            events.push(json!({"name": name, "summary": summary, "result": result}));
+            msgs.push(json!({"role":"tool", "tool_call_id": c["id"], "content": serde_json::to_string(&result).unwrap_or_default()}));
+        }
+    }
+    // 合成 SSE：工具痕迹 + 正文
+    let mut out = String::new();
+    for ev in &events {
+        out.push_str(&format!("data: {}\n\n", json!({"moestrata_tool": {"name": ev["name"], "summary": ev["summary"]}})));
+    }
+    if content.trim().is_empty() {
+        content = "（模型只调用了工具，没有给出正文）".to_string();
+    }
+    let chars: Vec<char> = content.chars().collect();
+    for chunk in chars.chunks(160) {
+        let t: String = chunk.iter().collect();
+        out.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":t}}]})));
+    }
+    out.push_str("data: [DONE]\n\n");
+    Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(out)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Response {
+    if let Some(cid) = req.instance.strip_prefix("cloud:") {
+        let Some(c) = load_cloud().into_iter().find(|x| x.id == cid) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error":"云端 provider 不存在"}))).into_response();
+        };
+        let (base, headers) = cloud_auth(&c);
+        let prof = c.models.get(&c.model).cloned().unwrap_or(Value::Null);
+        let mt = req.max_tokens.unwrap_or_else(|| prof["max_tokens"].as_u64().unwrap_or(c.max_tokens as u64));
+        let mut body = json!({"model": c.model, "messages": req.messages, "stream": true, "max_tokens": mt});
+        if prof["reasoning"].as_bool().unwrap_or(false) {
+            let eff = prof["effort"].as_str().unwrap_or("medium");
+            body["reasoning_effort"] = json!(eff);
+        }
+        let mut rb = cloud_client(&c).post(format!("{base}/chat/completions")).json(&body);
+        for (k, v) in headers { rb = rb.header(k, v); }
+        let resp = match rb.send().await {
+            Ok(r) => r,
+            Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        };
+        if !resp.status().is_success() {
+            let code = resp.status(); let text = resp.text().await.unwrap_or_default();
+            return (code, Json(json!({"error": text}))).into_response();
+        }
+        let body = Body::from_stream(resp.bytes_stream());
+        return Response::builder().status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(body).unwrap();
+    }
+    let list = app.instances.lock().await.clone();
+    let inst = list.iter().find(|x| x.id == req.instance)
+        .or_else(|| list.iter().find(|x| !x.url.is_empty()));
+    let Some(inst) = inst else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
+    };
+    let url = format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'));
+    // 引擎只认自己加载的模型名，实例 id 往往不一致，先问 /v1/models
+    let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
+    if req.advanced {
+        return chat_advanced(&app, &inst, &served, &req).await;
+    }
+    let body = json!({
+        "model": served, "messages": req.messages, "stream": true,
+        "max_tokens": req.max_tokens.unwrap_or(4096),
+    });
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
+    let resp = match cli.post(&url).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return (code, Json(json!({"error": text}))).into_response();
+    }
+    // 透传 SSE，同时统计实时解码/预填速度（llama.cpp 的 /metrics 在 MTP 下不计数）
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
+    {
+        let app2 = app.clone();
+        let iid = inst.id.clone();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut up = resp.bytes_stream();
+            let mut pending = String::new();
+            let mut dec_tps: Option<f64> = None;
+            let mut pre_tps: Option<f64> = None;
+            let t0 = std::time::Instant::now();
+            let mut chars = 0usize;
+            let mut first: Option<f64> = None;
+            while let Some(chunk) = up.next().await {
+                let Ok(b) = chunk else { break };
+                pending.push_str(&String::from_utf8_lossy(&b));
+                while let Some(pos) = pending.find('\n') {
+                    let line: String = pending.drain(..=pos).collect();
+                    let line = line.trim();
+                    let Some(d) = line.strip_prefix("data:") else { continue };
+                    let d = d.trim(); if d.is_empty() || d == "[DONE]" { continue; }
+                    if let Ok(j) = serde_json::from_str::<Value>(d) {
+                        if let Some(t) = j.get("timings") {
+                            if let Some(v) = t["predicted_per_second"].as_f64() { dec_tps = Some(v); }
+                            if let Some(v) = t["prompt_per_second"].as_f64() { pre_tps = Some(v); }
+                        }
+                        let d0 = &j["choices"][0]["delta"];
+                        if let Some(c) = d0["content"].as_str().or_else(|| d0["reasoning_content"].as_str()) {
+                            if first.is_none() { first = Some(t0.elapsed().as_secs_f64()); }
+                            chars += c.chars().count();
+                        }
+                    }
+                }
+                if tx.send(Ok(b)).await.is_err() { break; }
+            }
+            let total = t0.elapsed().as_secs_f64().max(0.01);
+            let dec = dec_tps.unwrap_or_else(|| chars as f64 / total);
+            let mut m = app2.speed.lock().await;
+            m.insert(iid, json!({"decode_tps": (dec*10.0).round()/10.0,
+                "prefill_tps": pre_tps.map(|v|(v*10.0).round()/10.0).unwrap_or(0.0),
+                "ttft": first, "ts": unix_secs(), "live": true}));
+        });
+    }
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(body)
+        .unwrap()
+}
+
+async fn api_health() -> Json<Value> {
+    Json(json!({"ok": true, "app": "MoeStrata", "version": env!("CARGO_PKG_VERSION"), "ts": now()}))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // 本机引擎一般不在系统 PATH 里，启动时补上常见目录
+    {
+        let mut path = std::env::var("PATH").unwrap_or_default();
+        let home_local = std::env::var("HOME").map(|h| format!("{h}/.local/bin")).unwrap_or_default();
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/data/apps/basalt/bin",
+                      "/data/opt/llama-cpp-giga/build/bin", "/data/apps/llama.cpp/build/bin",
+                      home_local.as_str()] {
+            if extra.is_empty() { continue; }
+            if PathBuf::from(extra).is_dir() { path = format!("{extra}:{path}"); }
+        }
+        std::env::set_var("PATH", path);
+    }
+    let app = Arc::new(App {
+        instances: Mutex::new(load_instances()),
+        children: Mutex::new(HashMap::new()),
+        vers: Arc::new(Mutex::new(HashMap::new())),
+        jobs: assets::load_jobs(),
+        tune: Mutex::new(HashMap::new()),
+        speed: Mutex::new(HashMap::new()),
+    });
+    tokio::spawn(auto_register_loop(app.clone()));
+    {
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let m = app2.jobs.lock().await;
+                assets::save_jobs(&m);
+            }
+        });
+    }
+    let ui_dir = std::env::var("MOESTRATA_UI").ok().filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| moe_home().join("ui"));
+    let ui = ServeDir::new(ui_dir.to_string_lossy().to_string());
+    let router = Router::new()
+        .route("/api/health", get(api_health))
+        .route("/api/engines", get(api_engines))
+        .route("/api/instances", get(api_instances).post(api_instances_save))
+        .route("/api/sessions", get(api_sessions).post(api_session_create))
+        .route("/api/sessions/:id", get(api_session_get).patch(api_session_update).delete(api_session_delete))
+        .route("/api/instances/:id/start", post(api_start))
+        .route("/api/instances/:id/preview", get(api_preview))
+        .route("/api/instances/:id", axum::routing::delete(api_instance_delete).patch(api_patch_instance))
+        .route("/api/instances/:id/autotune", post(api_autotune))
+        .route("/api/instances/:id/deep_tune", post(api_deep_tune))
+        .route("/api/instances/:id/ai_tune", post(api_ai_tune))
+        .route("/api/instances/:id/tune_status", get(api_tune_status))
+        .route("/api/instances/:id/tune_strategy", get(api_tune_strategy))
+        .route("/api/instances/:id/tune_plan", post(api_tune_plan))
+        .route("/api/tune/deps/install", post(api_tune_deps_install))
+        .route("/api/quickdeploy", post(api_quickdeploy))
+        .route("/api/engines/install", post(api_install))
+        .route("/api/engines/storage", get(api_engines_storage).post(api_engines_storage_set))
+        .route("/api/engines/install/status", get(api_install_status))
+        .route("/api/engines/source", post(api_engine_source))
+        .route("/api/engines/source/status", get(api_engine_source_status))
+        .route("/api/engines/installed", get(api_installed))
+        .route("/api/system", get(api_system))
+        .route("/api/system/live", get(api_system_live))
+        .route("/api/system/memory", post(api_memory_priv))
+        .route("/api/debug", get(api_debug))
+        .route("/api/advisor/context", get(api_advisor_context))
+        .route("/api/advisor/chat", post(api_advisor_chat))
+        .route("/api/cloud", get(api_cloud_list).post(api_cloud_save))
+        .route("/api/cloud/vendors", get(api_cloud_vendors))
+        .route("/api/engram/find", post(api_engram_find))
+        .route("/api/engram/fetch", post(api_engram_fetch))
+        .route("/api/engram/fetch/status", get(api_engram_fetch_status))
+        .route("/api/engram/repack", post(api_engram_repack))
+        .route("/api/engram/repack/status", get(api_engram_repack_status))
+        .route("/api/cloud/models", post(api_cloud_models))
+        .route("/api/cloud/guess", post(api_cloud_guess))
+        .route("/api/guess/instance", post(api_instance_guess))
+        .route("/api/cloud/test", post(api_cloud_test))
+        .route("/api/cloud/delete", post(api_cloud_delete))
+        .route("/api/instances/:id/stop", post(api_stop))
+        .route("/api/engines/:id/assets", get(api_engine_assets))
+        .route("/api/engines/download", post(api_download))
+        .route("/api/market/ms_token", get(api_ms_token_get).post(api_ms_token))
+        .route("/api/market/readme", get(api_market_readme))
+        .route("/api/models/download", post(api_model_download))
+        .route("/api/models/recent", get(api_recent_models))
+        .route("/api/translate", post(api_translate))
+        .route("/api/storage", get(api_storage).post(api_storage_set))
+        .route("/api/storage/move", post(api_storage_move))
+        .route("/api/convert/tools", get(api_convert_tools))
+        .route("/api/convert", post(api_convert))
+        .route("/api/convert/status", get(api_convert_status))
+        .route("/api/download/settings", get(api_dl_settings).post(api_dl_settings_set))
+        .route("/api/download/probe", post(api_dl_probe))
+        .route("/api/downloads", get(api_downloads))
+        .route("/api/downloads/cancel", post(api_download_cancel))
+        .route("/api/downloads/:id", axum::routing::delete(api_download_delete))
+        .route("/api/open", get(api_open_path))
+        .route("/api/downloads/pause", post(api_download_pause))
+        .route("/api/downloads/resume", post(api_download_resume))
+        .route("/api/market", get(api_market))
+        .route("/api/market/feed", get(api_market_feed))
+        .route("/api/market/detail", get(api_market_detail))
+        .route("/api/market/memtables", get(api_market_memtables))
+        .route("/api/market/memtable/download", post(api_market_memtable_download))
+        .route("/api/market/memtable/status", get(api_market_memtable_status))
+        .route("/api/chat", post(api_chat))
+        .route("/v1/models", get(api_v1_models))
+        .route("/v1/chat/completions", post(api_v1_chat))
+        .route("/api/dsh/provider", get(api_dsh_provider))
+        .route("/api/dsh/apply", post(api_dsh_apply))
+        .fallback_service(ui)
+        .layer(CorsLayer::permissive())
+        .with_state(app);
+
+    let addr = std::env::var("MOESTRATA_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("MoeStrata on http://{addr}");
+    axum::serve(listener, router).await?;
+    Ok(())
+}

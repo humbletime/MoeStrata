@@ -1,0 +1,568 @@
+//! 引擎发布资产：抓 GitHub release 的 expanded_assets 页面（免 API 限流），
+//! 按平台/架构/加速器分类，供 UI 选择「适合自己电脑」的那一包，并支持下载。
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: String,
+    pub os: String,
+    pub arch: String,
+    pub accel: String,
+}
+
+fn classify(name: &str) -> (String, String, String) {
+    let n = name.to_lowercase();
+    let os = if n.contains("win") { "win" }
+        else if n.contains("macos") || n.contains("osx") || n.contains("darwin") { "macos" }
+        else if n.contains("android") { "android" }
+        else if n.contains("ios") { "ios" }
+        else if n.contains("ubuntu") || n.contains("linux") { "linux" }
+        else { "other" };
+    let arch = if n.contains("arm64") || n.contains("aarch64") { "arm64" }
+        else if n.contains("x64") || n.contains("x86_64") || n.contains("amd64") { "x64" }
+        else if n.contains("arm") { "arm" }
+        else { "any" };
+    let accel = if n.contains("cuda") || n.contains("cublas") { "cuda" }
+        else if n.contains("vulkan") { "vulkan" }
+        else if n.contains("rocm") || n.contains("hip") { "rocm" }
+        else if n.contains("metal") { "metal" }
+        else if n.contains("sycl") { "sycl" }
+        else { "cpu" };
+    (os.into(), arch.into(), accel.into())
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+}
+
+/// 从 expanded_assets HTML 里抠出 (name, href, size)。
+fn parse(html: &str, repo: &str) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    let mut rest = html;
+    while let Some(i) = rest.find("/releases/download/") {
+        // 往回找最近的 href="，把仓库段一起拿上
+        let before = &rest[..i];
+        let Some(h) = before.rfind("href=\"") else { rest = &rest[i + 18..]; continue };
+        let start = h + 6;
+        let tail = &rest[start..];
+        let Some(end) = tail.find('"') else { break };
+        let href = &tail[..end];
+        let name = href.rsplit('/').next().unwrap_or("").to_string();
+        let after = &tail[end..];
+        let window = &after[..after.len().min(3000)];
+        let mut size = String::new();
+        for tok in [" MB", " GB", " KB"] {
+            if let Some(p) = window.find(tok) {
+                let head = &window[..p];
+                let digits: String = head
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if !digits.is_empty() { size = format!("{digits}{tok}"); break; }
+            }
+        }
+        out.push((name, format!("https://github.com{href}"), size));
+        rest = &tail[end..];
+    }
+    let _ = repo;
+    out
+}
+
+pub async fn list(repo: &str, tag: &str) -> Vec<Asset> {
+    let url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+    let html = match cli.get(&url).header("User-Agent", "MoeStrata/0.1").send().await {
+        Ok(r) => r.text().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    parse(&html, repo)
+        .into_iter()
+        .filter(|(n, _, _)| seen.insert(n.clone()))
+        .map(|(name, url, size)| {
+            let (os, arch, accel) = classify(&name);
+            let _ = unescape(&name);
+            Asset { name, url, size, os, arch, accel }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- downloads
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub engine: String,
+    pub name: String,
+    pub url: String,
+    pub total: u64,
+    pub done: u64,
+    pub state: String, // running | done | failed
+    pub say: String,
+    pub path: String,
+    pub speed_bps: f64,
+    pub eta_s: f64,
+    pub mirror: String,
+    pub proxy: bool,
+    pub chunks_done: u64,
+    pub chunks_total: u64,
+    #[serde(default)] pub rel: String,
+    #[serde(default)] pub dest: String,
+    #[serde(default)] pub live: bool,
+    #[serde(skip, default)] pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub type Jobs = Arc<Mutex<HashMap<String, Job>>>;
+
+fn jobs_path() -> PathBuf { crate::paths::config("download-jobs.json") }
+
+/// 启动时读回下载记录：上次在跑的任务标成暂停，记录本身不清
+pub fn load_jobs() -> Jobs {
+    let mut map = HashMap::new();
+    if let Ok(t) = std::fs::read_to_string(jobs_path()) {
+        if let Ok(list) = serde_json::from_str::<Vec<Job>>(&t) {
+            for mut j in list {
+                j.live = false;
+                j.speed_bps = 0.0;
+                j.eta_s = 0.0;
+                if j.state == "running" {
+                    j.state = "paused".into();
+                    j.say = "服务重启，任务已暂停；点继续恢复".into();
+                }
+                map.insert(j.id.clone(), j);
+            }
+        }
+    }
+    Arc::new(Mutex::new(map))
+}
+
+pub fn save_jobs(map: &HashMap<String, Job>) {
+    let list: Vec<Job> = map.values().cloned().collect();
+    if let Ok(t) = serde_json::to_string_pretty(&list) {
+        if let Some(d) = jobs_path().parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(jobs_path(), t);
+    }
+}
+
+pub fn new_jobs() -> Jobs { Arc::new(Mutex::new(HashMap::new())) }
+
+pub fn engine_dir() -> PathBuf {
+    let base = crate::storage::models_dir();
+    let d = base.join("downloads");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+// ---------------------------------------------------------------- 高速下载器
+// 多镜像测速 + 多连接分段 + 断点续传 + 实时速度/ETA
+use serde::{Deserialize};
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Cfg {
+    pub mirrors: Vec<String>,
+    pub threads: usize,
+    pub chunk_mb: usize,
+    pub auto: bool,
+    pub mirror: String,
+    #[serde(default)]
+    pub proxy: String,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg {
+            mirrors: vec![
+                "".into(),
+                "https://ghfast.top/".into(),
+                "https://gh-proxy.com/".into(),
+                "https://ghproxy.net/".into(),
+                "https://gh.llkk.cc/".into(),
+                "https://github.moeyy.xyz/".into(),
+            ],
+            threads: 16,
+            chunk_mb: 16,
+            auto: true,
+            mirror: "".into(),
+            proxy: String::new(),
+        }
+    }
+}
+
+fn cfg_path() -> PathBuf { crate::paths::config("download.json") }
+
+pub fn load_cfg() -> Cfg {
+    std::fs::read_to_string(cfg_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cfg(c: &Cfg) -> std::io::Result<()> {
+    let p = cfg_path();
+    if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
+    std::fs::write(p, serde_json::to_string_pretty(c).unwrap_or_default())
+}
+
+/// 国内源（魔搭 / hf-mirror）强制直连，不走任何代理；其余源才按下载设置走代理
+fn client_for(url: &str, timeout: u64) -> reqwest::Client {
+    let cfg = load_cfg();
+    let domestic = url.contains("modelscope.cn") || url.contains("hf-mirror.com");
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(10));
+    if domestic {
+        b = b.no_proxy();
+    } else if !cfg.proxy.is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) { b = b.proxy(p); }
+    }
+    b.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn client_with(timeout: u64) -> reqwest::Client {
+    let cfg = load_cfg();
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(10));
+    if !cfg.proxy.is_empty() {
+        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) { b = b.proxy(p); }
+    }
+    b.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn wrap(mirror: &str, url: &str) -> String {
+    if mirror.is_empty() { url.to_string() } else { format!("{mirror}{url}") }
+}
+
+/// 每个镜像拉 2 MB 测吞吐（5 s 超时），返回 MB/s
+async fn probe_one(client: &reqwest::Client, mirror: &str, url: &str) -> f64 {
+    let u = wrap(mirror, url);
+    let t0 = std::time::Instant::now();
+    let resp = client.get(&u).header("Range", "bytes=0-2097151")
+        .header("User-Agent", "MoeStrata/0.2").send().await;
+    let Ok(r) = resp else { return 0.0 };
+    if !r.status().is_success() { return 0.0; }
+    let mut got: u64 = 0;
+    let mut stream = r.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(Ok(b)) = stream.next().await {
+        got += b.len() as u64;
+        if got >= 2 * 1024 * 1024 { break; }
+    }
+    let secs = t0.elapsed().as_secs_f64().max(0.01);
+    (got as f64 / 1_048_576.0) / secs
+}
+
+pub async fn probe(url: &str) -> Vec<Value> {
+    let cfg = load_cfg();
+    let client = client_with(8);
+    let mut out = vec![];
+    for m in &cfg.mirrors {
+        let mbps = probe_one(&client, m, url).await;
+        out.push(json!({"mirror": m, "label": if m.is_empty() { "直连 GitHub".to_string() } else { m.clone() }, "mbps": mbps}));
+    }
+    out.sort_by(|a, b| b["mbps"].as_f64().unwrap_or(0.0).partial_cmp(&a["mbps"].as_f64().unwrap_or(0.0)).unwrap());
+    out
+}
+
+static MIRROR_CACHE: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
+
+fn cache() -> &'static tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>> {
+    MIRROR_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+async fn best_mirror(url: &str, cfg: &Cfg) -> String {
+    if !cfg.auto { return cfg.mirror.clone(); }
+    let host = url.split('/').nth(2).unwrap_or("github.com").to_string();
+    {
+        let c = cache().lock().await;
+        if let Some((m, t)) = c.get(&host) {
+            if t.elapsed().as_secs() < 600 { return m.clone(); }
+        }
+    }
+    // 并行测速，每个最多 3 s；比串行快一个数量级
+    let mut tasks = vec![];
+    for m in cfg.mirrors.clone() {
+        let url = url.to_string();
+        tasks.push(tokio::spawn(async move {
+            let client = client_with(3);
+            let v = probe_one(&client, &m, &url).await;
+            (m, v)
+        }));
+    }
+    let mut best = String::new();
+    let mut best_v = 0.0;
+    for t in tasks {
+        if let Ok((m, v)) = t.await {
+            if v > best_v { best_v = v; best = m; }
+        }
+    }
+    let mut c = cache().lock().await;
+    c.insert(host, (best.clone(), std::time::Instant::now()));
+    best
+}
+
+fn update<F: FnOnce(&mut Job)>(jobs: &Jobs, id: &str, f: F) {
+    if let Ok(mut m) = jobs.try_lock() { if let Some(j) = m.get_mut(id) { f(j); } }
+}
+
+pub async fn start(jobs: Jobs, engine: String, name_raw: String, url: String) -> String {
+    let dir = engine_dir().join(&engine);
+    start_at(jobs, engine, name_raw, url, dir, None).await
+}
+
+/// 指定落盘目录下载：name_raw 可含子目录（会保留），dest_dir 可以是模型目录。
+pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String, dest_dir: PathBuf, display: Option<String>) -> String {
+    let rel = name_raw.trim_start_matches('/').to_string();
+    let name = display.unwrap_or_else(|| rel.replace('/', " · "));
+    let dir0 = dest_dir.clone();
+    let _ = std::fs::create_dir_all(&dir0);
+    let id = format!("{}-{}", engine, rel.replace(['/', '\\', ' '], "_"));
+    {
+        let mut map = jobs.lock().await;
+        if let Some(j) = map.get(&id) { if j.state == "running" { return id; } }
+        let proxy_on = !load_cfg().proxy.is_empty();
+        map.insert(id.clone(), Job { id: id.clone(), engine: engine.clone(), name: name.clone(),
+            url: url.clone(), total: 0, done: 0, state: "running".into(), say: "选择最快镜像…".into(),
+            path: String::new(), speed_bps: 0.0, eta_s: 0.0, mirror: String::new(), proxy: proxy_on,
+            chunks_done: 0, chunks_total: 0, rel: rel.clone(), dest: dir0.to_string_lossy().to_string(), live: true,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+    }
+    let jobs2 = jobs.clone();
+    let id2 = id.clone();
+    tokio::spawn(async move {
+        let dir = dest_dir;
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let dst = dir.join(&rel);
+        if let Some(p) = dst.parent() { let _ = tokio::fs::create_dir_all(p).await; }
+        let part = PathBuf::from(format!("{}.part", dst.display()));
+        let meta = PathBuf::from(format!("{}.part.json", dst.display()));
+        let cfg = load_cfg();
+        let mirror = best_mirror(&url, &cfg).await;
+        let real = wrap(&mirror, &url);
+        update(&jobs2, &id2, |j| { j.mirror = if mirror.is_empty() { "直连".into() } else { mirror.clone() }; j.say = format!("镜像 {} · {} 连接", if mirror.is_empty(){"直连"}else{"加速"}, cfg.threads); });
+
+        let cli = client_for(&url, 120);
+
+        // HEAD 拿大小与 Range 支持
+        let head = tokio::time::timeout(Duration::from_secs(10),
+            cli.head(&real).header("User-Agent", "MoeStrata/0.2").send()).await.ok().and_then(|r| r.ok());
+        let (total, ranges) = match head {
+            Some(h) => {
+                let len = h.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let ar = h.headers().get("accept-ranges").and_then(|v| v.to_str().ok()).unwrap_or("").contains("bytes");
+                (len, ar)
+            }
+            None => (0, false),
+        };
+        update(&jobs2, &id2, |j| j.total = total);
+
+        // 单连接流式（不支持 Range 或很小）
+        if total == 0 || !ranges || total < 8 * 1024 * 1024 {
+            let res = cli.get(&real).header("User-Agent", "MoeStrata/0.2").send().await;
+            let Ok(r) = res else {
+                update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="连接失败".into(); });
+                return;
+            };
+            let Ok(mut f) = tokio::fs::File::create(&part).await else { return; };
+            use tokio::io::AsyncWriteExt;
+            let mut stream = r.bytes_stream();
+            use futures_util::StreamExt;
+            let counter = AtomicU64::new(0);
+            let mut last = std::time::Instant::now();
+            let mut last_pos: u64 = 0;
+            while let Some(Ok(b)) = stream.next().await {
+                loop {
+                    let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
+                    if st == "cancelled" { break; }
+                    if st != "paused" { break; }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if jobs2.lock().await.get(&id2).map(|j| j.state == "cancelled").unwrap_or(false) { break; }
+                if f.write_all(&b).await.is_err() { break; }
+                let n = counter.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
+                if last.elapsed().as_millis() > 500 {
+                    let dt = last.elapsed().as_secs_f64();
+                    let sp = (n - last_pos) as f64 / dt;
+                    last = std::time::Instant::now(); last_pos = n;
+                    update(&jobs2, &id2, |j| { j.done = n; j.speed_bps = sp; j.eta_s = if sp > 1.0 && j.total > n { (j.total - n) as f64 / sp } else { 0.0 }; });
+                }
+            }
+            let _ = f.flush().await;
+            let _ = tokio::fs::rename(&part, &dst).await;
+            update(&jobs2, &id2, |j| { j.done = j.total.max(j.done); if j.state != "cancelled" { j.state="done".into(); } j.say="完成".into(); j.path = dst.display().to_string(); });
+            return;
+        }
+
+        // 多连接分段
+        let chunk = (cfg.chunk_mb.max(1) * 1024 * 1024) as u64;
+        let nchunks = (total + chunk - 1) / chunk;
+        let threads = cfg.threads.clamp(1, 16);
+        // 断点续传：读已有 meta
+        let mut done_mask: Vec<bool> = vec![false; nchunks as usize];
+        if let Ok(t) = std::fs::read_to_string(&meta) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                if v["total"].as_u64() == Some(total) {
+                    if let Some(arr) = v["done"].as_array() {
+                        for (i, b) in arr.iter().enumerate() {
+                            if i < done_mask.len() { done_mask[i] = b.as_bool().unwrap_or(false); }
+                        }
+                    }
+                }
+            }
+        }
+        let file = std::fs::OpenOptions::new().create(true).write(true).read(true).open(&part).ok();
+        let Some(file) = file else {
+            update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="建文件失败".into(); });
+            return;
+        };
+        let _ = file.set_len(total);
+        let file = Arc::new(file);
+        let done_bytes = Arc::new(AtomicU64::new(0));
+        let base_done: u64 = done_mask.iter().enumerate().filter(|(_,d)| **d)
+            .map(|(i,_)| { let st = i as u64 * chunk; (total - st).min(chunk) }).sum();
+        done_bytes.store(base_done, Ordering::Relaxed);
+        update(&jobs2, &id2, |j| { j.done = base_done; j.chunks_total = nchunks; j.chunks_done = done_mask.iter().filter(|x| **x).count() as u64; });
+
+        // 进度线程
+        {
+            let jobs3 = jobs2.clone(); let id3 = id2.clone();
+            let db = done_bytes.clone();
+            tokio::spawn(async move {
+                let mut last = std::time::Instant::now(); let mut last_pos = db.load(Ordering::Relaxed);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let cur = db.load(Ordering::Relaxed);
+                    let dt = last.elapsed().as_secs_f64();
+                    let sp = (cur - last_pos) as f64 / dt.max(0.01);
+                    last = std::time::Instant::now(); last_pos = cur;
+                    let mut finished = false;
+                    update(&jobs3, &id3, |j| {
+                        j.done = cur; j.speed_bps = sp;
+                        j.eta_s = if sp > 1.0 && j.total > cur { (j.total - cur) as f64 / sp } else { 0.0 };
+                        if j.state != "running" { finished = true; }
+                    });
+                    if finished { break; }
+                }
+            });
+        }
+
+        // 并发拉取
+        let files = file.clone(); let db = done_bytes.clone();
+        let jobs4 = jobs2.clone(); let id4 = id2.clone();
+        let real2 = real.clone(); let cli2 = cli.clone();
+        let mask = Arc::new(tokio::sync::Mutex::new(done_mask.clone()));
+        let sem = Arc::new(tokio::sync::Semaphore::new(threads));
+        let mut tasks = vec![];
+        for i in 0..nchunks {
+            if done_mask[i as usize] { continue; }
+            let meta4 = meta.clone();
+            let (files, db, jobs4, id4, real2, cli2, mask, meta4) =
+                (files.clone(), db.clone(), jobs4.clone(), id4.clone(), real2.clone(), cli2.clone(), mask.clone(), meta4);
+            let sem2 = sem.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = sem2.acquire().await.ok()?;
+                let start = i * chunk; let en = (start + chunk - 1).min(total - 1);
+                let mut off = start;
+                let mut attempt = 0;
+                loop {
+                    let r = cli2.get(&real2).header("Range", format!("bytes={off}-{en}"))
+                        .header("User-Agent", "MoeStrata/0.2").send().await;
+                    match r {
+                        Ok(resp) if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                            use futures_util::StreamExt;
+                            let mut stream = resp.bytes_stream();
+                            let mut ok = true;
+                            loop {
+                                let state = { jobs4.lock().await.get(&id4).map(|j| j.state.clone()).unwrap_or_default() };
+                                if state == "cancelled" { return None; }
+                                if state == "paused" {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    continue;
+                                }
+                                // 15 秒没有新数据：断开这个分块，按已有偏移重新 Range 接上
+                                let nxt = tokio::time::timeout(Duration::from_secs(15), stream.next()).await;
+                                let b = match nxt {
+                                    Ok(Some(Ok(b))) => b,
+                                    _ => { ok = false; break; }
+                                };
+                                if crate::write_at(&files, &b, off).is_err() { ok = false; break; }
+                                off += b.len() as u64;
+                                db.fetch_add(b.len() as u64, Ordering::Relaxed);
+                            }
+                            if ok && off >= en + 1 {
+                                {
+                                    let mut m = mask.lock().await;
+                                    m[i as usize] = true;
+                                    // 每完成一块就落盘，服务重启/暂停后还能续传
+                                    let _ = std::fs::write(&meta4, json!({"total": total, "done": *m}).to_string());
+                                    update(&jobs4, &id4, |j| j.chunks_done += 1);
+                                }
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                    attempt += 1;
+                    if attempt >= 8 { break; }
+                    tokio::time::sleep(Duration::from_millis(800 * attempt as u64)).await;
+                }
+                None
+            }));
+        }
+        let mut all_ok = true;
+        for t in tasks { if t.await.ok().flatten().is_none() { all_ok = false; } }
+        let maskv = mask.lock().await.clone();
+        let _ = std::fs::write(&meta, json!({"total": total, "done": maskv}).to_string());
+        let ok_all = maskv.iter().all(|x| *x);
+        let avg = done_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+        if ok_all {
+            let _ = std::fs::rename(&part, &dst);
+            let _ = std::fs::remove_file(&meta);
+            update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
+                j.say = format!("完成 · {avg:.1} MiB · 镜像 {}", if mirror.is_empty(){"直连"}else{mirror.as_str()}); j.eta_s = 0.0; });
+        } else {
+            update(&jobs2, &id2, |j| { j.state="failed".into();
+                j.say = format!("部分分段失败（{}/{} 块），已保留断点，可重试", maskv.iter().filter(|x|**x).count(), maskv.len()); });
+        }
+        let _ = all_ok;
+    });
+    id
+}
+
+pub fn view(jobs: &HashMap<String, Job>) -> Value {
+    json!({ "jobs": jobs.values().cloned().collect::<Vec<_>>() })
+}
+
+
+pub fn remove(jobs: &mut HashMap<String, Job>, id: &str, purge: bool) -> Value {
+    let Some(j) = jobs.remove(id) else { return json!({"ok": false, "say": "没有这个记录"}) };
+    let mut deleted = vec![];
+    if purge {
+        let mut cands: Vec<PathBuf> = vec![];
+        if !j.path.is_empty() {
+            let p = PathBuf::from(&j.path);
+            cands.push(PathBuf::from(format!("{}.part", p.display())));
+            cands.push(PathBuf::from(format!("{}.part.json", p.display())));
+            cands.insert(0, p);
+        } else {
+            let dir = engine_dir().join(&j.engine);
+            cands.push(dir.join(&j.name));
+            cands.push(dir.join(format!("{}.part", j.name)));
+            cands.push(dir.join(format!("{}.part.json", j.name)));
+        }
+        for x in cands {
+            if x.exists() {
+                if std::fs::remove_file(&x).is_ok() { deleted.push(x.display().to_string()); }
+            }
+        }
+    }
+    json!({"ok": true, "purged": purge, "deleted": deleted})
+}

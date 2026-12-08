@@ -1,0 +1,101 @@
+//! 模型格式转换：把开源社区的转换器登记成可执行工具，统一跑后台任务并留日志。
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[derive(Clone, Serialize)]
+pub struct Tool {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub target: &'static str,
+    pub note: &'static str,
+    pub inputs: &'static [&'static str],
+    pub available: bool,
+    pub missing: String,
+}
+
+fn exists(p: &str) -> bool { Path::new(p).exists() }
+
+pub fn tools() -> Value {
+    let hf2gguf = "/data/build/lcpp-new/llama.cpp-b13044/convert_hf_to_gguf.py";
+    let prism = "/data/opt/llama-prism";
+    let quant_prism = format!("{prism}/llama-quantize");
+    let quant_prism = format!("{prism}/llama-quantize"); let quant_prism = quant_prism.as_str(); let quant_new = "/data/build/lcpp-new/llama.cpp-b13044/build/bin/llama-quantize";
+    let basalt_conv = "/data/apps/basalt/tools/convert/convert.py";
+    let ninfer = "/data/build/ninfer-all/src/tools/convert/__main__.py";
+    let list = vec![
+        Tool { id: "hf2gguf", name: "HF 权重 → GGUF", target: "gguf",
+            note: "llama.cpp 官方 convert_hf_to_gguf.py；支持 safetensors 目录，输出 bf16/f16/q8_0",
+            inputs: &["src_dir", "out_file", "outtype"],
+            available: exists(hf2gguf), missing: if exists(hf2gguf) { "".into() } else { hf2gguf.into() } },
+        Tool { id: "gguf_quant", name: "GGUF 再量化", target: "gguf",
+            note: "llama-quantize：把已转换的 GGUF 压到 Q4_K_M / Q5_K_M / Q8_0 等",
+            inputs: &["src_file", "out_file", "qtype"],
+            available: exists(quant_prism) || exists(quant_new), missing: if exists(quant_prism) || exists(quant_new) { "".into() } else { quant_prism.into() } },
+        Tool { id: "basalt_pack", name: "GGUF / HF → .basalt", target: "basalt",
+            note: "basalt 官方 tools/convert/convert.py；支持 --checkpoint（Qwen3.5 系）或 --gguf + --mmproj",
+            inputs: &["src", "out_file", "mmproj"],
+            available: exists(basalt_conv), missing: if exists(basalt_conv) { "".into() } else { basalt_conv.into() } },
+        Tool { id: "basalt_nvfp4", name: "NVFP4 加速包（50 系）", target: "basalt",
+            note: "从 NVIDIA 的 NVFP4 checkpoint 重建加速包：--sections-from 基础 .basalt + --dense-q6k；体积通常比原版小很多",
+            inputs: &["base", "checkpoint", "out_file"],
+            available: exists(basalt_conv), missing: if exists(basalt_conv) { "".into() } else { basalt_conv.into() } },
+        Tool { id: "ninfer_pack", name: "GGUF → .ninfer v3", target: "ninfer",
+            note: "NInfer-all 的 tools.convert --recipe（如 bonsai2_27b_ternary）；需要其 Python 依赖",
+            inputs: &["src_file", "out_file", "recipe"],
+            available: exists(ninfer), missing: if exists(ninfer) { "".into() } else { ninfer.into() } },
+    ];
+    json!({"ok": true, "tools": list})
+}
+
+pub fn build(tool: &str, p: &Value) -> Result<(String, Vec<String>, String), String> {
+    let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+    match tool {
+        "hf2gguf" => {
+            let src = s("src_dir"); let out = s("out_file"); let ty = if s("outtype").is_empty() { "bf16".into() } else { s("outtype") };
+            if src.is_empty() || out.is_empty() { return Err("要填源目录和输出文件".into()); }
+            Ok(("python3".into(), vec![
+                "/data/build/lcpp-new/llama.cpp-b13044/convert_hf_to_gguf.py".into(), src,
+                "--outfile".into(), out, "--outtype".into(), ty], "/data/build/lcpp-new/llama.cpp-b13044".into()))
+        }
+        "gguf_quant" => {
+            let src = s("src_file"); let out = s("out_file"); let ty = if s("qtype").is_empty() { "Q4_K_M".into() } else { s("qtype") };
+            if src.is_empty() || out.is_empty() { return Err("要填源 GGUF 和输出文件".into()); }
+            let bin = if exists("/data/opt/llama-prism/llama-quantize") { "/data/opt/llama-prism/llama-quantize" }
+                      else { "/data/build/lcpp-new/llama.cpp-b13044/build/bin/llama-quantize" };
+            Ok((bin.into(), vec![src, out, ty], "/tmp".into()))
+        }
+        "basalt_pack" => {
+            let src = s("src"); let out = s("out_file"); let mmproj = s("mmproj");
+            if src.is_empty() || out.is_empty() { return Err("要填源（目录或 GGUF）和输出文件".into()); }
+            let mut a = vec!["tools/convert/convert.py".into()];
+            if src.to_lowercase().ends_with(".gguf") {
+                a.push("--gguf".into()); a.push(src);
+                if mmproj.is_empty() { a.push("--no-vision".into()); } else { a.push("--mmproj".into()); a.push(mmproj); }
+            } else {
+                a.push("--checkpoint".into()); a.push(src);
+                if !mmproj.is_empty() { a.push("--mmproj".into()); a.push(mmproj); }
+            }
+            a.push("--out".into()); a.push(out);
+            Ok(("python3".into(), a, "/data/apps/basalt".into()))
+        }
+        "basalt_nvfp4" => {
+            let base = s("base"); let ck = s("checkpoint"); let out = s("out_file");
+            if base.is_empty() || ck.is_empty() || out.is_empty() {
+                return Err("要填基础 .basalt、NVFP4 checkpoint 目录和输出文件".into());
+            }
+            Ok(("python3".into(), vec!["tools/convert/convert.py".into(),
+                "--sections-from".into(), base, "--checkpoint".into(), ck,
+                "--dense-q6k".into(), "--out".into(), out], "/data/apps/basalt".into()))
+        }
+        "ninfer_pack" => {
+            let src = s("src_file"); let out = s("out_file"); let recipe = if s("recipe").is_empty() { "bonsai2_27b_ternary".into() } else { s("recipe") };
+            if src.is_empty() || out.is_empty() { return Err("要填源文件和输出文件".into()); }
+            Ok(("python3".into(), vec!["-m".into(), "tools.convert".into(),
+                "--recipe".into(), recipe, "--source".into(), format!("ternary={src}"),
+                "--components".into(), "text,vision,mtp".into(), "--proposal".into(),
+                "--name".into(), "moestrata".into(), "--out".into(), out], "/data/build/ninfer-all/src".into()))
+        }
+        other => Err(format!("没有这个工具：{other}")),
+    }
+}
