@@ -351,10 +351,15 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
 
         let cli = client_for(&url, 120);
 
+        // 续传记录里的总大小优先：换源/HEAD 不给长度时也能按分块续传
+        let meta_total = std::fs::read_to_string(&meta).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v["total"].as_u64()).unwrap_or(0);
+
         // HEAD 拿大小与 Range 支持
         let head = tokio::time::timeout(Duration::from_secs(10),
             cli.head(&real).header("User-Agent", "MoeStrata/0.2").send()).await.ok().and_then(|r| r.ok());
-        let (total, ranges) = match head {
+        let (mut total, mut ranges) = match head {
             Some(h) => {
                 let len = h.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 let ar = h.headers().get("accept-ranges").and_then(|v| v.to_str().ok()).unwrap_or("").contains("bytes");
@@ -362,10 +367,16 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
             }
             None => (0, false),
         };
+        if total == 0 && meta_total > 0 { total = meta_total; ranges = true; }
+        if meta_total > 0 && total > 0 && total != meta_total {
+            // 换到了不同大小的文件，旧分块作废
+            let _ = std::fs::remove_file(&meta);
+            let _ = std::fs::remove_file(&part);
+        }
         update(&jobs2, &id2, |j| j.total = total);
 
-        // 单连接流式（不支持 Range 或很小）
-        if total == 0 || !ranges || total < 8 * 1024 * 1024 {
+        // 单连接流式（无断点记录且不支持 Range 或很小）
+        if meta_total == 0 && (total == 0 || !ranges || total < 8 * 1024 * 1024) {
             let res = cli.get(&real).header("User-Agent", "MoeStrata/0.2").send().await;
             let Ok(r) = res else {
                 update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="连接失败".into(); });

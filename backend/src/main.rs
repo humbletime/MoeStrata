@@ -665,6 +665,59 @@ async fn api_download_pause(State(app): State<Arc<App>>, Json(body): Json<Value>
     Json(json!({"ok": false, "say": "任务不在运行"}))
 }
 
+fn hf_parts(u: &str) -> Option<(String, String)> {
+    for host in ["https://huggingface.co/", "https://hf-mirror.com/"] {
+        if let Some(rest) = u.strip_prefix(host) {
+            if let Some((repo, tail)) = rest.split_once("/resolve/") {
+                if let Some((_rev, file)) = tail.split_once('/') {
+                    return Some((repo.to_string(), file.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn modelscope_url(repo: &str, file: &str) -> Option<(String, u64)> {
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15))
+        .user_agent("MoeStrata/0.4").build().ok()?;
+    for rev in ["main", "master"] {
+        let cand = format!("https://modelscope.cn/models/{repo}/resolve/{rev}/{file}");
+        if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
+            if r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                let total = r.headers().get("content-range").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next().and_then(|x| x.parse::<u64>().ok())).unwrap_or(0);
+                if total > 0 { return Some((cand, total)); }
+            }
+        }
+    }
+    None
+}
+
+async fn api_download_switch(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let job = { let m = app.jobs.lock().await; m.get(&id).cloned() };
+    let Some(j) = job else { return Json(json!({"ok": false, "say": "没有这个任务"})); };
+    if j.engine != "models" { return Json(json!({"ok": false, "say": "只有模型下载支持换源"})); }
+    let Some((repo, file)) = hf_parts(&j.url) else { return Json(json!({"ok": false, "say": "解析不了当前下载地址"})); };
+    let Some((newurl, total)) = modelscope_url(&repo, &file).await else {
+        return Json(json!({"ok": false, "say": "魔搭没有同名文件，保持原源"}));
+    };
+    if j.total > 0 && total != j.total {
+        return Json(json!({"ok": false, "say": format!("魔搭文件大小不一致（{} vs {}），保持原源", total, j.total)}));
+    }
+    if j.url == newurl { return Json(json!({"ok": true, "say": "已经是魔搭源"})); }
+    {
+        let mut m = app.jobs.lock().await;
+        if let Some(x) = m.get_mut(&id) { x.state = "cancelled".into(); x.say = "切换下载源…".into(); }
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let rel = if j.rel.is_empty() { j.name.clone() } else { j.rel.clone() };
+    let dest = if !j.dest.is_empty() { PathBuf::from(&j.dest) } else { assets::engine_dir().join(&j.engine) };
+    assets::start_at(app.jobs.clone(), "models".into(), rel, newurl, dest, Some(j.name.clone())).await;
+    Json(json!({"ok": true, "say": "已切到魔搭源，继续断点续传"}))
+}
+
 async fn api_download_resume(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
     let id = body["id"].as_str().unwrap_or("").to_string();
     let job = { let m = app.jobs.lock().await; m.get(&id).cloned() };
@@ -673,32 +726,11 @@ async fn api_download_resume(State(app): State<Arc<App>>, Json(body): Json<Value
     if !j.live {
         // 服务重启后记录还在、工作线程没了：按原 URL/目标目录重新拉起（.part 会续传）
         let mut url = j.url.clone();
-        // HF 直连慢：续传时优先换成魔搭同名仓库（同一文件、国内更快）
-        if j.engine == "models" {
-            let orig = url.clone();
-            if let Some(rest) = orig.strip_prefix("https://huggingface.co/") {
-                if let Some((repo, tail)) = rest.split_once("/resolve/") {
-                    if let Some((_rev, file)) = tail.split_once('/') {
-                        if let Ok(cli) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
-                            let mut switched = false;
-                            for rev in ["main", "master"] {
-                                let cand = format!("https://modelscope.cn/models/{repo}/resolve/{rev}/{file}");
-                                if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
-                                    if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                                        url = cand; switched = true; break;
-                                    }
-                                }
-                            }
-                            if !switched {
-                                let cand = format!("https://hf-mirror.com/{repo}/resolve/main/{file}");
-                                if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
-                                    if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                                        url = cand;
-                                    }
-                                }
-                            }
-                        }
-                    }
+        // 续传时重新探测：优先魔搭同名仓库（国内更快），保留 .part 分块
+        if j.engine == "models" && !url.contains("modelscope.cn") {
+            if let Some((repo, file)) = hf_parts(&url) {
+                if let Some((c, t)) = modelscope_url(&repo, &file).await {
+                    if j.total == 0 || t == j.total { url = c; }
                 }
             }
         }
@@ -2885,7 +2917,8 @@ async fn api_ms_token_get() -> Json<Value> {
 
 /// 给 HF 仓库文件找可用源。优先级：魔搭 > HuggingFace > hf-mirror。
 async fn hf_sources(repo: &str, file: &str) -> Vec<(String, String)> {
-    let cli = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().unwrap();
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(12))
+        .user_agent("MoeStrata/0.4").build().unwrap();
     let enc = |x: &str| urlencoding(x);
     let cands = vec![
         ("modelscope".to_string(), format!("https://modelscope.cn/models/{repo}/resolve/main/{}", enc(file)), 3),
@@ -3806,6 +3839,7 @@ async fn main() -> Result<()> {
         .route("/api/open", get(api_open_path))
         .route("/api/downloads/pause", post(api_download_pause))
         .route("/api/downloads/resume", post(api_download_resume))
+        .route("/api/downloads/switch_source", post(api_download_switch))
         .route("/api/market", get(api_market))
         .route("/api/market/feed", get(api_market_feed))
         .route("/api/market/detail", get(api_market_detail))

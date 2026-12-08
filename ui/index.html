@@ -2101,6 +2101,7 @@ async function dlsJobs(){
       <div class="dl-btns">
         ${j.state==='running'?`<button class="btn xs" data-p="${esc(j.id)}">暂停</button>`:''}
         ${j.state==='paused'?`<button class="btn xs" data-r="${esc(j.id)}">继续</button>`:''}
+        ${j.engine==='models'&&(j.state==='running'||j.state==='paused')?`<button class="btn xs" data-sw="${esc(j.id)}" title="重新探测魔搭/hf-mirror 并切到更快的源">换源</button>`:''}
         ${(j.state==='running'||j.state==='paused')?`<button class="btn xs" data-c="${esc(j.id)}">取消</button>`:''}
         ${(()=>{ const dir=j.path? j.path.replace(/\/[^/]+$/,'') : (j.dest||'');
           return dir?`<button class="btn xs" data-opendir="${esc(dir)}">打开目录</button>`:''; })()}
@@ -2111,6 +2112,11 @@ async function dlsJobs(){
   box.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>j('/api/downloads/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.p})}).then(dlsJobs));
   box.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>j('/api/downloads/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.r})}).then(dlsJobs));
   box.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>j('/api/downloads/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.c})}).then(dlsJobs));
+  box.querySelectorAll('[data-sw]').forEach(b=>b.onclick=async()=>{
+    b.disabled=true; b.textContent='换源中…';
+    const r=await j('/api/downloads/switch_source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.sw})}).catch(e=>({ok:false,say:e.message}));
+    toast(r.say||(r.ok?'已切换':'切换失败'), r.ok?'ok':'err'); dlsJobs();
+  });
   box.querySelectorAll('[data-mv2]').forEach(b=>b.onclick=()=>{ const job=jobs.find(x=>x.name===b.dataset.mv2); moveDialog(job?.path||'', b.dataset.mv2); });
   box.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>dlDelete(b.dataset.d, b.dataset.n));
   box.querySelectorAll('[data-opendir]').forEach(b=>b.onclick=()=>{
