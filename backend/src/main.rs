@@ -1540,6 +1540,23 @@ async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> 
     res
 }
 
+async fn api_file(Query(q): Query<HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    let p = std::path::Path::new(&path);
+    if !agent_path_ok(p) { return (StatusCode::FORBIDDEN, "forbidden").into_response(); }
+    let Ok(bytes) = std::fs::read(p) else { return (StatusCode::NOT_FOUND, "not found").into_response(); };
+    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    let ct = match ext.as_str() {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp",
+        "gif" => "image/gif", "mp4" => "video/mp4", "webm" => "video/webm",
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "pdf" => "application/pdf",
+        "txt" | "md" | "json" | "log" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, ct)
+        .body(Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn api_system_live(State(app): State<Arc<App>>) -> Json<Value> {
     let mut v = system::live();
     v["engines"] = engine_speeds(app).await;
@@ -3602,6 +3619,9 @@ async fn api_dsh_provider() -> Json<Value> {
 struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: String,
                  messages: Vec<Value>, #[serde(default)] stream: bool,
                  #[serde(default)] advanced: bool,
+                 #[serde(default)] adv_perm: String,
+                 #[serde(default)] adv_web: bool,
+                 #[serde(default)] adv_reason: bool,
                  #[serde(default)] max_tokens: Option<u64> }
 
 async fn served_model(url: &str) -> Option<String> {
@@ -3612,15 +3632,26 @@ async fn served_model(url: &str) -> Option<String> {
 
 
 /// 高级权限：只读文件 + MoeStrata 状态查询的工具
-fn agent_tools() -> Value {
-    json!([
-        {"type":"function","function":{"name":"fs_list","description":"列出目录内容（只读，限用户目录或 /data）",
-            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}},
-        {"type":"function","function":{"name":"fs_read","description":"读取文本文件（最多 64KB，只读）",
-            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}},
-        {"type":"function","function":{"name":"moe_status","description":"查询 MoeStrata 的实例、调优与记忆表状态",
-            "parameters":{"type":"object","properties":{}}}}
-    ])
+fn agent_tools(perm: &str, web: bool) -> Value {
+    let mut t = vec![
+        json!({"type":"function","function":{"name":"fs_list","description":"列出目录内容（限用户目录或 /data）",
+            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}}),
+        json!({"type":"function","function":{"name":"fs_read","description":"读取文本文件（最多 64KB）",
+            "parameters":{"type":"object","properties":{"path":{"type":"string","description":"绝对路径"}},"required":["path"]}}}),
+        json!({"type":"function","function":{"name":"moe_status","description":"查询 MoeStrata 的实例、调优与记忆表状态",
+            "parameters":{"type":"object","properties":{}}}}),
+    ];
+    if perm == "workspace" || perm == "full" {
+        t.push(json!({"type":"function","function":{"name":"fs_write","description": if perm=="workspace" { "在 MoeStrata 工作区创建/覆写文件" } else { "在允许范围内创建/覆写文件" },
+            "parameters":{"type":"object","properties":{
+                "path":{"type":"string","description":"绝对路径；workspace 权限只能写工作区"},
+                "content":{"type":"string","description":"UTF-8 文本内容"}},"required":["path","content"]}}}));
+    }
+    if web {
+        t.push(json!({"type":"function","function":{"name":"web_search","description":"用 Bing 搜索网页，返回标题/链接/摘要",
+            "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}));
+    }
+    Value::Array(t)
 }
 
 fn agent_path_ok(p: &std::path::Path) -> bool {
@@ -3633,7 +3664,7 @@ fn agent_path_ok(p: &std::path::Path) -> bool {
         && !s.contains("/.ssh") && !s.contains("/.gnupg") && !s.contains("/.config/")
 }
 
-async fn agent_exec(app: &Arc<App>, name: &str, args: &Value) -> Value {
+async fn agent_exec(app: &Arc<App>, perm: &str, name: &str, args: &Value) -> Value {
     match name {
         "fs_list" => {
             let path = args["path"].as_str().unwrap_or("");
@@ -3665,6 +3696,30 @@ async fn agent_exec(app: &Arc<App>, name: &str, args: &Value) -> Value {
             json!({"path": path, "bytes": md.len(), "truncated": md.len() as usize > n,
                 "binary": bin, "content": if bin { String::new() } else { text }})
         }
+        "fs_write" => {
+            if perm != "workspace" && perm != "full" { return json!({"error":"当前权限不允许写文件"}); }
+            let path = args["path"].as_str().unwrap_or("");
+            let content = args["content"].as_str().unwrap_or("");
+            let p = std::path::Path::new(path);
+            let ws = crate::paths::home().join("workspace");
+            if perm == "workspace" {
+                let ok = p.canonicalize().map(|c| c.starts_with(&ws)).unwrap_or(false)
+                    || path.starts_with(ws.to_string_lossy().as_ref());
+                if !ok { return json!({"error":format!("workspace 权限只能写 {}", ws.display())}); }
+            } else if !agent_path_ok(p) {
+                return json!({"error":"路径不在允许范围"});
+            }
+            if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+            match std::fs::write(p, content) {
+                Ok(_) => json!({"path": path, "bytes": content.len(), "ok": true}),
+                Err(e) => json!({"error": e.to_string()}),
+            }
+        }
+        "web_search" => {
+            let q = args["query"].as_str().unwrap_or("");
+            let hits = web_search_bing(q, 5).await;
+            json!({"query": q, "results": hits})
+        }
         "moe_status" => {
             let list = app.instances.lock().await.clone();
             let insts: Vec<Value> = list.iter().map(|x| json!({
@@ -3683,6 +3738,8 @@ async fn agent_exec(app: &Arc<App>, name: &str, args: &Value) -> Value {
 
 /// 高级权限的聊天：工具循环（只读），最后把工具痕迹与正文按 SSE 返回
 async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatReq) -> Response {
+    let perm = if req.adv_perm.is_empty() { "read".to_string() } else { req.adv_perm.clone() };
+    let tools = agent_tools(&perm, req.adv_web);
     let system = "你是运行在用户本机 MoeStrata 中的模型。用户已授予高级权限（只读）：\n\
         - 可用 fs_list / fs_read 读取用户目录与 /data 下的文件，重点是模型目录与下载目录；\n\
         - 可用 moe_status 查询 MoeStrata 的实例、调优、记忆表状态；\n\
@@ -3697,8 +3754,9 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
     let mut tot_prompt_ms: f64 = 0.0; let mut tot_pred_ms: f64 = 0.0;
     let mut tot_cache: u64 = 0; let mut last_prompt_tokens: u64 = 0;
     let mut ttft: f64 = 0.0; let mut calls = 0usize;
+    let mut reasoning = String::new();
     for _ in 0..5 {
-        let body = json!({"model": model, "messages": msgs, "tools": agent_tools(),
+        let body = json!({"model": model, "messages": msgs, "tools": tools,
             "tool_choice": "auto", "max_tokens": 2048, "stream": false});
         let resp = match cli.post(format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'))).json(&body).send().await {
             Ok(r) => r,
@@ -3723,6 +3781,7 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
             last_prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(last_prompt_tokens);
         }
         let msg = v["choices"][0]["message"].clone();
+        if let Some(r) = msg["reasoning_content"].as_str() { if !r.is_empty() { reasoning.push_str(r); reasoning.push('\n'); } }
         if let Some(c) = msg["content"].as_str() { if !c.is_empty() { content.push_str(c); } }
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() { break; }
@@ -3730,21 +3789,25 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
         for c in calls {
             let name = c["function"]["name"].as_str().unwrap_or("");
             let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-            let result = agent_exec(app, name, &args).await;
+            let result = agent_exec(app, &perm, name, &args).await;
             let summary = match name {
                 "fs_list" => format!("列出 {}", args["path"].as_str().unwrap_or("")),
                 "fs_read" => format!("读取 {}", args["path"].as_str().unwrap_or("")),
                 "moe_status" => "查询 MoeStrata 状态".to_string(),
                 _ => name.to_string(),
             };
-            events.push(json!({"name": name, "summary": summary, "result": result}));
+            let file = result["path"].as_str().unwrap_or("").to_string();
+            events.push(json!({"name": name, "summary": summary, "result": result, "file": file}));
             msgs.push(json!({"role":"tool", "tool_call_id": c["id"], "content": serde_json::to_string(&result).unwrap_or_default()}));
         }
     }
-    // 合成 SSE：工具痕迹 + 正文
+    // 合成 SSE：推理过程 + 工具痕迹 + 正文
     let mut out = String::new();
+    if !reasoning.trim().is_empty() {
+        out.push_str(&format!("data: {}\n\n", json!({"moestrata_reasoning": reasoning})));
+    }
     for ev in &events {
-        out.push_str(&format!("data: {}\n\n", json!({"moestrata_tool": {"name": ev["name"], "summary": ev["summary"]}})));
+        out.push_str(&format!("data: {}\n\n", json!({"moestrata_tool": {"name": ev["name"], "summary": ev["summary"], "file": ev["file"]}})));
     }
     if content.trim().is_empty() {
         content = "（模型只调用了工具，没有给出正文）".to_string();
@@ -3990,6 +4053,7 @@ async fn main() -> Result<()> {
         .route("/api/downloads/cancel", post(api_download_cancel))
         .route("/api/downloads/:id", axum::routing::delete(api_download_delete))
         .route("/api/open", get(api_open_path))
+        .route("/api/file", get(api_file))
         .route("/api/downloads/pause", post(api_download_pause))
         .route("/api/downloads/resume", post(api_download_resume))
         .route("/api/downloads/switch_source", post(api_download_switch))

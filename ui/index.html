@@ -75,6 +75,12 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
 .ctx-bar{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--line);margin:6px 0 4px}
 .ctx-bar i{display:block;height:100%}
 .ctx-bar i:nth-child(1){background:#8a8a97}.ctx-bar i:nth-child(2){background:#a78bfa}.ctx-bar i:nth-child(3){background:#4f8cff}
+.file-card{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--bg-card);border-radius:8px;padding:6px 8px;margin:6px 0;font-size:11px;flex-wrap:wrap}
+.file-card img,.file-card video{max-width:180px;max-height:120px;border-radius:6px;border:1px solid var(--line-soft)}
+.file-card .fp{min-width:0;flex:1;word-break:break-all;color:var(--tx-3)}
+.reason{border:1px solid var(--line);border-radius:8px;padding:6px 9px;margin:6px 0;font-size:11px;color:var(--tx-3)}
+.reason summary{cursor:pointer;color:var(--tx-4)}
+.reason pre{white-space:pre-wrap;margin:6px 0 0;font-size:11px;line-height:1.55;color:var(--tx-3);max-height:260px;overflow:auto}
 .stage-bar{display:flex;gap:3px;margin-top:6px;height:7px}
 .stage-bar i{flex:1;border-radius:3px;background:var(--line);transition:background .2s}
 .stage-bar i.on{background:var(--pri)}
@@ -1598,7 +1604,10 @@ function renderSessions(){
 }
 
 async function openSession(id){
+  if(busy){ toast('当前回复还没结束，等它完成再切换，避免消息被覆盖','warn'); return; }
+  const seq = (SESS.seq = (SESS.seq||0) + 1);
   const d = await j('/api/sessions/'+encodeURIComponent(id));
+  if(seq !== SESS.seq) return;
   if(!d.ok){ toast(d.say||'打不开','err'); return; }
   SESS.active = id;
   CHAT = (d.session.messages||[]).filter(m=>m.role==='user'||m.role==='assistant');
@@ -1642,12 +1651,14 @@ function sessionMenu(id){
   };
 }
 
-async function persistSession(){
-  if(!SESS.active) return;
-  const first = CHAT.find(m=>m.role==='user');
+async function persistSession(msgs, sid){
+  sid = sid || SESS.active; if(!sid) return;
+  msgs = msgs || CHAT;
+  const first = msgs.find(m=>m.role==='user');
   const title = (first?.content||'新会话').slice(0,24).replace(/\n/g,' ');
-  await j('/api/sessions/'+encodeURIComponent(SESS.active),{method:'PATCH',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({messages:CHAT, title: (SESS.list.find(s=>s.id===SESS.active)?.title==='新会话'||!SESS.list.find(s=>s.id===SESS.active)) ? title : undefined, model: CUR||''})}).catch(()=>{});
+  const meta = SESS.list.find(s=>s.id===sid);
+  await j('/api/sessions/'+encodeURIComponent(sid),{method:'PATCH',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({messages:msgs, title: (meta?.title==='新会话'||!meta) ? title : undefined, model: CUR||''})}).catch(()=>{});
   loadSessions();
 }
 
@@ -3488,16 +3499,19 @@ async function send(){
   if(!CUR){ toast('先选择一个实例','warn'); $('#instChip').focus(); return; }
   $('#input').value=''; $('#input').style.height='auto';
   if(!SESS.active){ await newSession(); }
-  CHAT.push({role:'user',content:text}); renderChat();
+  const sid0 = SESS.active, chat0 = CHAT;
+  chat0.push({role:'user',content:text}); renderChat();
   const holder=document.createElement('div'); holder.className='msg a';
   holder.innerHTML=`<div class="ai" id="live"><span class="thinking">正在思考…</span></div>`;
   $('#chat').appendChild(holder);
   const live=holder.querySelector('#live');
   busy=true; $('#send').disabled=true; let acc='';
-  const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0, ttftOverride=null;
+  const t0=performance.now(); let firstAt=null, usage=null, timings=null, lastMark=t0, ttftOverride=null, reasoningText='';
   try{
     const r=await fetch(API+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({instance:CUR,messages:CHAT,stream:true,advanced:ADVPERM,stream_options:{include_usage:true}})});
+      body:JSON.stringify({instance:CUR,messages:chat0,stream:true,advanced:ADVPERM,
+        adv_perm:ADV_CFG.perm, adv_web:ADV_CFG.web, adv_reason:ADV_CFG.reason,
+        stream_options:{include_usage:true}})});
     if(!r.ok) throw new Error('HTTP '+r.status+' '+(await r.text()).slice(0,200));
     const rd=r.body.getReader(), dec=new TextDecoder(); let buf='';
     while(true){ const {value,done}=await rd.read();
@@ -3510,11 +3524,26 @@ async function send(){
         let jj; try{ jj=JSON.parse(data); }catch(e){ continue; }
         if(jj.moestrata_tool){
           SSTAT.tool_ms += performance.now()-lastMark; SSTAT.steps++; lastMark=performance.now();
+          const t=jj.moestrata_tool;
           const d=document.createElement('div'); d.className='mut';
           d.style.fontSize='11px'; d.style.margin='2px 0';
-          d.textContent='🔧 '+(jj.moestrata_tool.summary||jj.moestrata_tool.name||'工具调用');
+          d.textContent='🔧 '+(t.summary||t.name||'工具调用');
           holder.insertBefore(d, live);
+          if(t.file){
+            const f=String(t.file); const ext=(f.split('.').pop()||'').toLowerCase();
+            const isImg=['png','jpg','jpeg','webp','gif'].includes(ext);
+            const isVid=['mp4','webm','mov'].includes(ext);
+            const card=document.createElement('div'); card.className='file-card';
+            card.innerHTML=`${isImg?`<img src="/api/file?path=${encodeURIComponent(f)}">`:isVid?`<video src="/api/file?path=${encodeURIComponent(f)}" controls></video>`:''}
+              <span class="fp">${esc(f)}</span>
+              <button class="btn xs" data-open="${esc(f)}">打开</button>
+              <button class="btn xs" data-prev="${esc(f)}">预览</button>`;
+            holder.insertBefore(card, live);
+            card.querySelector('[data-open]').onclick=()=>j('/api/open?path='+encodeURIComponent(f));
+            card.querySelector('[data-prev]').onclick=()=>window.open(API+'/api/file?path='+encodeURIComponent(f),'_blank');
+          }
         }
+        if(jj.moestrata_reasoning){ reasoningText=jj.moestrata_reasoning; }
         if(jj.usage) usage=jj.usage;
         if(jj.timings) timings=jj.timings;
         if(jj.moestrata_stats){
@@ -3535,6 +3564,11 @@ async function send(){
       if(done) break;
     }
   }catch(e){ acc+=(acc?'\n\n':'')+'⚠ '+e.message; }
+  if(ADV_CFG.reason && reasoningText.trim()){
+    const det=document.createElement('details'); det.className='reason';
+    det.innerHTML=`<summary>推理过程</summary><pre>${esc(reasoningText)}</pre>`;
+    holder.insertBefore(det, live);
+  }
   busy=false; $('#send').disabled=false;
   if(!acc.trim()) acc='（这一轮没有返回内容）';
   const endAt=performance.now();
@@ -3564,14 +3598,14 @@ async function send(){
   const hit = (cacheN && promptTotal) ? (cacheN/promptTotal*100) : null;
   const ppsRaw = timings?.prompt_per_second;
   const pps = (ppsRaw>10 && ppsRaw<5000) ? ppsRaw : null;
-  CHAT.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps}}); renderChat();
+  chat0.push({role:'assistant',content:acc,stats:{ttft,tps,tokens,prompt:promptTotal,ctxpct,hit,pps}}); if(SESS.active===sid0) renderChat();
   const pTok = usage?.prompt_tokens ?? ((timings?.prompt_n??0)+(timings?.cache_n??0));
   const cTok = usage?.prompt_tokens_details?.cached_tokens ?? timings?.cache_n ?? 0;
   TSTAT.prompt += pTok; TSTAT.out += tokens; TSTAT.cached += cTok; TSTAT.last_prompt = pTok;
   SSTAT.model_ms += (decS>0?decS:genS)*1000; SSTAT.ttft_sum += ttft; SSTAT.ttft_n++; SSTAT.tokens += tokens; SSTAT.rounds++;
   if(tps!=null){ SSTAT.dec_tokens += tokens; SSTAT.dec_ms += decS*1000; }
   updateSessStat();
-  persistSession();
+  persistSession(chat0, sid0);
 }
 
 /* ---------- 设置 / 一键优化 ---------- */
@@ -4111,7 +4145,10 @@ $('#input').addEventListener('input',e=>{ e.target.style.height='auto'; e.target
 $('#refresh').onclick=()=>{ loadAll(); setView(VIEW, document.querySelector(`#nav button[data-v="${VIEW}"]`)); toast('已刷新','ok'); };
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>setView(b.dataset.v,b));
 $('#instChip').onclick=()=>pickInstance();
-try{ ADVPERM=localStorage.getItem('moe.advperm')==='1'; }catch(e){}
+let ADV_CFG={perm:'read',web:false,reason:false};
+try{ const raw=localStorage.getItem('moe.adv'); if(raw) ADV_CFG=Object.assign(ADV_CFG,JSON.parse(raw)); else if(localStorage.getItem('moe.advperm')==='1') ADV_CFG.perm='full'; }catch(e){}
+ADVPERM=ADV_CFG.perm!=='read';
+try{ if(localStorage.getItem('moe.advperm')==='1') ADVPERM=true; }catch(e){}
 if(window.moeWin && window.moeWin.onModelScopeCookie){
   window.moeWin.onModelScopeCookie(async ck=>{
     if(!ck) return;
@@ -4132,10 +4169,32 @@ if(window.moeWin && window.moeWin.onModelScopeToken){
   });
 }
 { const ap=$('#advPerm');
-  const paint=()=>{ if(!ap) return; ap.classList.toggle('pri',ADVPERM); ap.textContent=ADVPERM?'高级·开':'高级'; };
+  const paint=()=>{ if(!ap) return; ap.classList.toggle('pri',ADVPERM); ap.textContent=ADVPERM?(ADV_CFG.perm==='read'?'高级·开':`高级·${ADV_CFG.perm==='workspace'?'工作区':'完全'}`):'高级'; };
   paint();
-  if(ap) ap.onclick=()=>{ ADVPERM=!ADVPERM; try{ localStorage.setItem('moe.advperm',ADVPERM?'1':'0'); }catch(e){}
-    paint(); toast(ADVPERM?'高级权限已开：模型可只读访问模型/下载目录并查询 MoeStrata':'高级权限已关', ADVPERM?'ok':'warn'); };
+  if(ap) ap.onclick=()=>{
+    const c=ADV_CFG;
+    openSheet(`<h3>高级对话</h3>
+      <div class="sub">控制模型能看什么、改什么，以及是否展示推理过程和联网。</div>
+      <label class="field" style="margin-top:12px"><span>对话权限</span>
+        <select id="adv_perm">
+          <option value="read" ${c.perm==='read'?'selected':''}>仅可查看（只读用户目录与 /data）</option>
+          <option value="workspace" ${c.perm==='workspace'?'selected':''}>只在工作区修改（可写 workspace）</option>
+          <option value="full" ${c.perm==='full'?'selected':''}>完全权限（允许范围内可写）</option>
+        </select></label>
+      <label class="ck" style="margin-top:12px"><input type="checkbox" id="adv_web" ${c.web?'checked':''}><span>网络搜索（Bing，结果会附链接）</span></label>
+      <label class="ck" style="margin-top:8px"><input type="checkbox" id="adv_reason" ${c.reason?'checked':''}><span>显示模型推理过程（可折叠）</span></label>
+      <div class="mut sm" style="margin-top:10px">Agent 创建的文件会以卡片交付：可打开、查看路径；图片/视频可直接预览。</div>
+      <div class="sheet-foot"><button class="btn pri" id="adv_save">保存</button><button class="btn" onclick="closeSheet()">取消</button></div>`, 520);
+    document.querySelector('#adv_save').onclick=()=>{
+      ADV_CFG.perm=document.querySelector('#adv_perm').value;
+      ADV_CFG.web=document.querySelector('#adv_web').checked;
+      ADV_CFG.reason=document.querySelector('#adv_reason').checked;
+      try{ localStorage.setItem('moe.adv',JSON.stringify(ADV_CFG)); }catch(e){}
+      ADVPERM = ADV_CFG.perm!=='read';
+      paint(); toast(`高级：${ADV_CFG.perm}${ADV_CFG.web?' · 联网':''}${ADV_CFG.reason?' · 推理':''}`,'ok');
+      closeSheet();
+    };
+  };
 }
 $('#panelClose').onclick=hidePanel;
 $('#railToggle').onclick=toggleRail;
