@@ -132,6 +132,8 @@ scripts/   构建、打包、一键安装
 
 > **MoeStrata** · by **humbletime** · https://github.com/humbletime/MoeStrata
 
+遇到问题见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
 商业授权请联系 [humbletime](https://github.com/humbletime)。中文摘要见 [docs/LEGAL.md](docs/LEGAL.md)，以 [LICENSE](LICENSE) 英文全文为准。
 
 ## 免责声明
