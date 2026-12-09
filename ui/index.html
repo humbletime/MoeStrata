@@ -1754,7 +1754,7 @@ function mkPaint(){
     b.disabled=true; b.textContent='已加入下载…';
     const d=await j('/api/engines/download',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({engine:'ninfer', name:file, url})});
-    toast(d.ok? '已加入下载队列（推理引擎页看进度）':'下载失败', d.ok?'ok':'err');
+    toast(d.ok? '已加入下载队列（在下载页看进度）':'下载失败', d.ok?'ok':'err');
     if(d.ok) b.textContent='下载中';
   });
   const msLogin=el.querySelector('#mk_ms_login2');
@@ -4753,19 +4753,6 @@ async function engAssets(id){
 }
 function osTag(os){ return {linux:"Linux",win:"Windows",macos:"macOS",android:"Android",ios:"iOS",other:"其它"}[os]||os; }
 
-function jobBars(){
-  if(!ENG_STATE.jobs.length) return '';
-  return `<div class="card"><div class="card-head"><h3>下载队列</h3><span class="tag">${ENG_STATE.jobs.length}</span></div>
-    ${ENG_STATE.jobs.map(j=>{
-      const pct = j.total? Math.round(j.done*100/j.total) : 0;
-      const size = j.total? `${(j.done/1048576).toFixed(1)} / ${(j.total/1048576).toFixed(1)} MB` : `${(j.done/1048576).toFixed(1)} MB`;
-      return `<div class="job"><div class="job-head"><span class="job-name">${esc(j.name)}</span>
-        <span>${esc(j.state)} · ${size}${j.say?' · '+esc(j.say):''}</span></div>
-        <div class="bar"><i style="width:${pct}%"></i></div>
-        ${j.state==='done'?`<button class="btn sm" data-inst="${esc(j.engine)}" data-file="${esc(j.name)}" style="margin-top:7px">解包并安装</button>`:''}</div>`;
-    }).join('')}</div>`;
-}
-
 function installWatch(id){
   let n=0;
   const box=document.querySelector('#eng_inst_'+CSS.escape(id));
@@ -4828,19 +4815,6 @@ async function engPoll(){
       }).join('') : '';
     }
   }
-  const box=document.querySelector('#eng_jobs');
-  if(box){
-    box.innerHTML=jobBars();
-    box.querySelectorAll('[data-inst]').forEach(b=>b.onclick=async()=>{
-      b.disabled=true; b.textContent='安装中…';
-      try{
-        const d=await j('/api/engines/install',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({engine:b.dataset.inst,file:b.dataset.file})});
-        b.textContent = d.ok? '安装中…' : '失败'; if(d.ok){ b.title=d.say||''; installWatch(b.dataset.inst); }
-        toast(d.say||(d.ok?'已开始安装':'安装失败'), d.ok?'ok':'err');
-      }catch(e){ b.textContent='失败'; toast('安装失败：'+e.message,'err'); }
-    });
-  }
   if(ENG_STATE.jobs.some(x=>x.state==='running') && !ENG_STATE.polling){
     ENG_STATE.polling=true;
     setTimeout(()=>{ ENG_STATE.polling=false; engPoll(); }, 1200);
@@ -4866,7 +4840,6 @@ async function renderEngines(){
       <button class="btn" id="dl_cfg">引擎目录</button>
       <button class="btn" id="dl_probe">测速当前源</button>
       <span class="mut" id="dl_hint" style="align-self:center"></span></div>
-    <div id="eng_jobs" style="margin:0 0 12px"></div>
     <div id="eng_list">${list.map(e=>`<div class="card eng-card">
       <div class="card-head"><div class="title-row">
         <h3>${esc(e.name)}</h3>
