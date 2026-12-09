@@ -4768,19 +4768,34 @@ function jobBars(){
 
 function installWatch(id){
   let n=0;
+  const box=document.querySelector('#eng_inst_'+CSS.escape(id));
+  if(box) box.innerHTML=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>安装/更新 · ${esc(id)}</span><span>准备中…</span></div></div>`;
   const tick=async()=>{
     const st=await j('/api/engines/install/status?id='+encodeURIComponent(id)).catch(()=>null);
+    const ds=await j('/api/downloads').catch(()=>({jobs:[]}));
+    const job=(ds.jobs||[]).find(j=>j.engine===id);
     if(!st) return;
-    const box=document.querySelector('#eng_inst_'+CSS.escape(id));
-    if(box){
-      if(st.phase==='idle'){ box.innerHTML=''; }
-      else {
+    const el=document.querySelector('#eng_inst_'+CSS.escape(id));
+    if(el){
+      let html='';
+      const installing = st.phase && !['idle','done','failed'].includes(st.phase);
+      if(installing){
         const pct=st.pct||0;
-        box.innerHTML=`<div class="job" style="margin-top:8px"><div class="job-head">
-          <span class="job-name">安装/更新 · ${esc(id)}</span>
-          <span>${esc(st.say||st.phase||'')} · ${pct}%</span></div>
-          <div class="bar"><i style="width:${pct}%"></i></div></div>`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head">
+          <span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>${esc(st.say||'安装/更新中')} · ${esc(id)}</span>
+          <span>${pct}%</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      } else if(job && ['running','queued','paused'].includes(job.state)){
+        const pct=job.total?Math.round(job.done*100/job.total):0;
+        const size=job.total?`${(job.done/1048576).toFixed(1)} / ${(job.total/1048576).toFixed(1)} MB`:`${(job.done/1048576).toFixed(1)} MB`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head">
+          <span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载 · ${esc(id)}</span>
+          <span>${esc(job.state)} · ${size}</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      } else if(job && job.state==='done' && st.phase!=='done'){
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载完成，准备解包 · ${esc(id)}</span><span></span></div></div>`;
+      } else if(st.phase==='idle'){
+        html='';
       }
+      el.innerHTML=html;
     }
     if(st.phase==='done'||st.phase==='failed'){
       toast(st.phase==='done'?`${id} 安装/更新完成`:`${id} 安装失败：${st.say||''}`, st.phase==='done'?'ok':'err');
