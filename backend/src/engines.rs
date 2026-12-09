@@ -74,6 +74,7 @@ pub fn basalt_config(inst: &Instance) -> Result<PathBuf, String> {
         "conversation-cache-disk-mib": 24576,
         "prompt-cache-every": 16384,
         "conversation-cache-recheck": true,
+        "fit-max-tokens": true,
     });
     if inst.resident_gib > 0 { engine["resident-budget-gib"] = json!(inst.resident_gib); }
     if inst.ram_keep_gib > 0 { engine["ram-reserve-mib"] = json!(inst.ram_keep_gib * 1024); }
