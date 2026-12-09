@@ -5122,8 +5122,24 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        diag::record("gateway", &format!("{} max_tokens={} msgs={} err={}", code, body["max_tokens"],
-            body["messages"].as_array().map(|a| a.len()).unwrap_or(0), text.chars().take(400).collect::<String>()));
+        diag::record("gateway", &format!("{} max_tokens={} msgs={} cache_key={} err={}", code, body["max_tokens"],
+            body["messages"].as_array().map(|a| a.len()).unwrap_or(0),
+            body.get("prompt_cache_key").and_then(|v| v.as_str()).unwrap_or(""),
+            text.chars().take(400).collect::<String>()));
+        if text.to_lowercase().contains("context") || text.contains("CONTEXT_WINDOW") {
+            // 有些引擎会复用旧 conversation cache，导致“新 prompt 很小但仍超窗”。
+            // 这里去掉 cache_key、只留最近几条，并把输出降到 1024 再试一次。
+            let mut b2 = body.clone();
+            b2.as_object_mut().map(|o| { o.remove("prompt_cache_key"); });
+            if let Some(arr) = b2["messages"].as_array_mut() {
+                let n = arr.len();
+                if n > 6 { arr.drain(0..n - 6); }
+            }
+            b2["max_tokens"] = json!(1024);
+            if let Ok(r2) = cli.post(&url).json(&b2).send().await {
+                if r2.status().is_success() { return stream_out(r2, 12).await; }
+            }
+        }
         return (code, Json(json!({"error": text}))).into_response();
     }
 
