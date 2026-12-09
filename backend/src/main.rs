@@ -408,7 +408,16 @@ elif [ -f Cargo.toml ]; then
 else
   echo '未识别构建系统（支持 CMake / pyproject / requirements / setup.py / forge.toml / Cargo.toml）'; exit 2
 fi
-echo '== 完成 =='
+echo '== 安装产物 =='
+mkdir -p '{base}/current/bin'
+found=0
+for d in build/bin build .venv/bin; do
+  if [ -d "$d" ]; then
+    find "$d" -maxdepth 1 -type f -perm -111 -exec cp -f {} '{base}/current/bin/' \; && found=1
+  fi
+done
+printf '{{"file":"source-build","tag":"source","at":%s}}' "$(date +%s)" > '{base}/installed.json'
+echo "== 完成（可执行文件：$found）=="
 "#, base = base.display(), repo = repo);
     let _ = std::fs::write(&status_p, json!({"phase":"running","say":"构建中","started":unix_secs()}).to_string());
     let log2 = log.clone(); let status2 = status_p.clone();
