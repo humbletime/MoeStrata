@@ -381,7 +381,8 @@ async fn api_engine_build(Json(body): Json<Value>) -> Json<Value> {
     let _ = std::fs::create_dir_all(&base);
     let repo = def.repo.clone();
     let script = format!(r#"set -e
-cd '{src}'
+mkdir -p '{base}/src'
+cd '{base}/src'
 if [ ! -d .git ]; then
   echo '== 克隆源码 =='
   git clone --depth 1 'https://github.com/{repo}.git' .
@@ -391,16 +392,24 @@ if [ -f CMakeLists.txt ]; then
   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
   echo '== 编译 =='
   cmake --build build -j"$(nproc)"
-elif [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+elif [ -f pyproject.toml ] || [ -f requirements.txt ] || [ -f setup.py ]; then
   echo '== Python 环境 =='
   python3 -m venv .venv
   .venv/bin/pip install -U pip
-  if [ -f pyproject.toml ]; then .venv/bin/pip install -e .; else .venv/bin/pip install -r requirements.txt; fi
+  if [ -f pyproject.toml ]; then .venv/bin/pip install -e .
+  elif [ -f setup.py ]; then .venv/bin/pip install -e .
+  else .venv/bin/pip install -r requirements.txt; fi
+elif [ -f forge.toml ]; then
+  echo '== Forge 构建 =='
+  forge build --release
+elif [ -f Cargo.toml ]; then
+  echo '== Cargo 构建 =='
+  cargo build --release
 else
-  echo '没有识别到 CMakeLists.txt / pyproject.toml / requirements.txt'; exit 2
+  echo '未识别构建系统（支持 CMake / pyproject / requirements / setup.py / forge.toml / Cargo.toml）'; exit 2
 fi
 echo '== 完成 =='
-"#, src = src.display(), repo = repo);
+"#, base = base.display(), repo = repo);
     let _ = std::fs::write(&status_p, json!({"phase":"running","say":"构建中","started":unix_secs()}).to_string());
     let log2 = log.clone(); let status2 = status_p.clone();
     tokio::spawn(async move {
