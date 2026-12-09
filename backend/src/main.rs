@@ -4245,6 +4245,12 @@ async fn team_verifier_stream(ep: &(String, String, String), cid: &str, nname: &
     Ok((content, tokens))
 }
 
+fn load_speed() -> HashMap<String, Value> {
+    std::fs::read_to_string(paths::config("speed.json")).ok()
+        .and_then(|t| serde_json::from_str::<HashMap<String, Value>>(&t).ok())
+        .unwrap_or_default()
+}
+
 async fn record_speed(app: &Arc<App>, id: &str, dec: f64, pre: f64, ttft: Option<f64>) {
     if id.is_empty() { return; }
     let mut m = app.speed.lock().await;
@@ -4259,6 +4265,7 @@ async fn record_speed(app: &Arc<App>, id: &str, dec: f64, pre: f64, ttft: Option
         "ttft_ok": ttft.is_some(),
         "live": true
     }));
+    if let Ok(t) = serde_json::to_string(&*m) { let _ = std::fs::write(paths::config("speed.json"), t); }
 }
 
 /// 有些模型的工具调用是文本格式（Qwen/Hermes 的 <tool_call> 块），这里兜底解析。
@@ -5164,6 +5171,7 @@ async fn stream_out_speed(app: Arc<App>, iid: String, resp: reqwest::Response, k
             "decode_tps": (dec*10.0).round()/10.0,
             "prefill_tps": pre_tps.map(|v|(v*10.0).round()/10.0).unwrap_or(0.0),
             "ttft": first, "ttft_ok": first.is_some(), "live": true}));
+        if let Ok(t) = serde_json::to_string(&*m) { let _ = std::fs::write(paths::config("speed.json"), t); }
     });
     let body_stream = Body::from_stream(ReceiverStream::new(rx));
     Response::builder().status(StatusCode::OK)
@@ -5829,7 +5837,7 @@ async fn main() -> Result<()> {
         vers: Arc::new(Mutex::new(HashMap::new())),
         jobs: assets::load_jobs(),
         tune: Mutex::new(HashMap::new()),
-        speed: Mutex::new(HashMap::new()),
+        speed: Mutex::new(load_speed()),
     });
     tokio::spawn(auto_register_loop(app.clone()));
     {
