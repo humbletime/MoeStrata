@@ -2325,6 +2325,24 @@ async function loadEngines(){
     if(VIEW==='engines' && !expanded) renderEngines();
   }catch(err){}
 }
+async function openTuneReportSettings(){
+  const r=await j('/api/tuning/settings').catch(()=>({cfg:{}}));
+  const c=r.cfg||{};
+  openSheet(`<h3>调优报告</h3>
+    <div class="sub">深度调优完成后会生成一份匿名报告：系统配置、模型名/大小/类别、引擎与加速方式、上下文/视觉、最终参数和测速结果。不包含用户名、路径、主机名等个人信息。</div>
+    <label style="display:flex;gap:9px;align-items:center;margin-top:12px;font-size:13px">
+      <input type="checkbox" id="tr_up" ${c.upload_reports?'checked':''}>
+      <span>匿名上传报告（默认关闭；关闭后只保存在本机 tuning/ 目录）</span></label>
+    <label class="field" style="margin-top:10px"><span>上传地址（可选，留空则不上传）</span>
+      <input id="tr_ep" value="${esc(c.endpoint||'')}" placeholder="https://your-collector.example/report"></label>
+    <div class="sheet-foot"><button class="btn pri" id="tr_save">保存</button><button class="btn" onclick="closeSheet()">取消</button></div>`, 560);
+  const sv=document.querySelector('#tr_save');
+  if(sv) sv.onclick=async()=>{
+    const rr=await j('/api/tuning/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({upload_reports:document.querySelector('#tr_up').checked, endpoint:document.querySelector('#tr_ep').value.trim()})});
+    toast(rr.ok?'已保存':'保存失败', rr.ok?'ok':'err'); if(rr.ok) closeSheet();
+  };
+}
 async function openAbout(){
   const d=await j('/api/version').catch(()=>null);
   const v=d||{version:'0.1.0',latest:'',update_available:false,can_update:false,release_url:'https://github.com/humbletime/MoeStrata/releases'};
@@ -2339,12 +2357,14 @@ async function openAbout(){
     <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
       <button class="btn sm" id="ab_check">检查更新</button>
       <button class="btn sm" id="ab_release">打开发布页</button>
+      <button class="btn sm" id="ab_tune_report">调优报告设置</button>
       ${v.can_update?'<button class="btn sm pri" id="ab_update">更新本地源码</button>':''}
     </div>
     <div id="ab_log" class="mut" style="margin-top:8px;font-size:11px;white-space:pre-wrap"></div>
     <div class="sheet-foot"><button class="btn" onclick="closeSheet()">关闭</button></div>`,560);
   document.querySelector('#ab_check').onclick=()=>{ closeSheet(); openAbout(); };
   document.querySelector('#ab_release').onclick=()=>{ window.open(v.release_url||'https://github.com/humbletime/MoeStrata/releases','_blank'); };
+  document.querySelector('#ab_tune_report').onclick=()=>{ closeSheet(); openTuneReportSettings(); };
   const up=document.querySelector('#ab_update');
   if(up) up.onclick=async()=>{
     up.disabled=true; const log=document.querySelector('#ab_log'); if(log) log.textContent='正在 git pull…';
@@ -4592,26 +4612,7 @@ function renderModels(){
     document.querySelectorAll('[data-fill]').forEach(b=>b.onclick=()=>{ $('#qd_path').value=b.dataset.fill; closeSheet(); toast('已填入路径','ok'); });
   };
 
-  const trc=$('#tune_report_cfg');
-  if(trc) trc.onclick=async(e)=>{
-    e.preventDefault();
-    const r=await j('/api/tuning/settings').catch(()=>({cfg:{}}));
-    const c=r.cfg||{};
-    openSheet(`<h3>调优报告</h3>
-      <div class="sub">深度调优完成后会生成一份匿名报告：系统配置、模型名/大小/类别、引擎与加速方式、上下文/视觉、最终参数和测速结果。不包含用户名、路径、主机名等个人信息。</div>
-      <label style="display:flex;gap:9px;align-items:center;margin-top:12px;font-size:13px">
-        <input type="checkbox" id="tr_up" ${c.upload_reports?'checked':''}>
-        <span>匿名上传报告（默认关闭；关闭后只保存在本机 tuning/ 目录）</span></label>
-      <label class="field" style="margin-top:10px"><span>上传地址（可选，留空则不上传）</span>
-        <input id="tr_ep" value="${esc(c.endpoint||'')}" placeholder="https://your-collector.example/report"></label>
-      <div class="sheet-foot"><button class="btn pri" id="tr_save">保存</button><button class="btn" onclick="closeSheet()">取消</button></div>`, 560);
-    const sv=document.querySelector('#tr_save');
-    if(sv) sv.onclick=async()=>{
-      const rr=await j('/api/tuning/settings',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({upload_reports:document.querySelector('#tr_up').checked, endpoint:document.querySelector('#tr_ep').value.trim()})});
-      toast(rr.ok?'已保存':'保存失败', rr.ok?'ok':'err'); if(rr.ok) closeSheet();
-    };
-  };
+  const trc=$('#tune_report_cfg'); if(trc) trc.onclick=(e)=>{e.preventDefault(); openTuneReportSettings();};
 
   document.querySelectorAll('[data-tune]').forEach(b=>b.onclick=()=>autotune(b.dataset.tune));
   document.querySelectorAll('[data-deep]').forEach(b=>b.onclick=()=>deepTune(b.dataset.deep));

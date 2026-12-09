@@ -1886,8 +1886,13 @@ async fn ai_emit(tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Er
 
 /// 在 AI 输出里抠出 JSON（允许被 ``` 包住）
 fn extract_json_obj(s: &str) -> Option<Value> {
-    let a = s.find('{')?;
-    let b = s.rfind('}')?;
+    for (i, _) in s.match_indices('{') {
+        let mut de = serde_json::Deserializer::from_str(&s[i..]).into_iter::<Value>();
+        if let Some(Ok(v)) = de.next() {
+            if v.get("candidates").is_some() { return Some(v); }
+        }
+    }
+    let a = s.find('{')?; let b = s.rfind('}')?;
     serde_json::from_str::<Value>(&s[a..=b]).ok()
 }
 
@@ -2539,7 +2544,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         by_field.entry(f).or_default().push(v);
     }
     let mut stages: Vec<(String, Vec<String>)> = vec![];
-    for (f, cap) in [("ubatch",2),("batch",2),("threads",1),("kv",1),("ncmoe",1)] {
+    for (f, cap) in [("ubatch",2),("batch",2),("threads",2),("kv",2),("ncmoe",2)] {
         if let Some(vals) = by_field.get(f) { let take: Vec<String> = vals.iter().take(cap).cloned().collect(); if !take.is_empty() { stages.push((f.to_string(), take)); } }
     }
     // AI 补充候选：只收可实测字段，和规则候选去重
@@ -2557,7 +2562,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         if trials.iter().any(|(a, b)| a == &f && b == &v) { continue; }
         trials.push((f, v)); ai_added += 1;
     }
-    if hw.vram_gb > 0.0 && hw.vram_gb < 20.0 && trials.len() > 4 { trials.truncate(4); }
+    if hw.vram_gb > 0.0 && hw.vram_gb < 20.0 && trials.len() > 6 { trials.truncate(6); }
     let total: usize = trials.len();
     let stage_names = json!([
         "思考：分析模型与候选","第 1 轮：多参数实测","第 2 轮：多参数实测","第 3 轮：多参数实测",
