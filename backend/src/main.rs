@@ -2581,21 +2581,15 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let mut done = 0usize;
     let mut fails = 0usize;
     let mut last_err = String::new();
-    let per_round = ((total + 6) / 7).max(1);
-    let mut idx = 0usize;
-    for round in 0..7usize {
-        if idx >= total { break; }
-        let end = (idx + per_round).min(total);
-        upd!(json!({"stage": 2 + round, "stage_label": format!("第 {} 轮：多参数实测", round + 1),
-            "done": done, "total": total, "current": format!("第 {} 轮：{} 个候选", round + 1, end - idx)}));
-        log!(format!("=== 第 {} 轮（{} 个候选）===", round + 1, end - idx));
-        for (field, v) in trials[idx..end].iter() {
-            let field = field.clone(); let v = v.clone();
-            done += 1;
-            let mut trial = cur.clone();
-            apply_patch(&mut trial, &field, &v);
-        upd!(json!({"done": done, "current": format!("{} = {}", field, v), "best_tps": best_tps}));
-        log!(format!("[{} / {}] {} = {}", done, total, field, v));
+    for (ci, (field, v)) in trials.iter().enumerate() {
+        let field = field.clone(); let v = v.clone();
+        done = ci + 1;
+        let stage = 2 + (ci * 7 / total.max(1)) as u64;
+        upd!(json!({"stage": stage, "stage_label": format!("候选实测 {}/{}", ci + 1, total),
+            "done": done, "total": total, "current": format!("候选 {}/{}：{} = {}", ci + 1, total, field, v), "best_tps": best_tps}));
+        log!(format!("=== 候选 {}/{}：{} = {} ===", ci + 1, total, field, v));
+        let mut trial = cur.clone();
+        apply_patch(&mut trial, &field, &v);
         {
             let mut list = app.instances.lock().await;
             if let Some(p) = list.iter().position(|x| x.id == id) { list[p] = trial.clone(); }
@@ -2605,32 +2599,38 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
         let ready = wait_health(&url, 150).await;
-        let mut bench = if ready { bench_best(&url, 160, 2).await } else { json!({"ok":false,"say":"启动超时"}) };
-        if bench["ok"].as_bool() != Some(true) || bench["decode_tps"].as_f64().unwrap_or(0.0) <= 0.0 {
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            bench = bench_decode(&url, 160).await;
-        }
-        let tps = bench["decode_tps"].as_f64().unwrap_or(0.0);
-        history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench}));
-        log!(format!("    → {}", if bench["ok"].as_bool().unwrap_or(false) { format!("{:.1} tok/s", tps) } else { "失败".into() }));
-            if bench["ok"].as_bool().unwrap_or(false) && tps > 0.0 {
-                fails = 0;
-            } else {
-                fails += 1;
-                last_err = bench["say"].as_str().unwrap_or("实例没有返回内容").to_string();
-                if fails >= 3 {
-                    let msg = format!("连续 {} 个候选启动/测速失败，调优中止：{}", fails, last_err);
-                    log!(msg.clone());
-                    diag::record("tune", &msg);
-                    upd!(json!({"phase":"done", "stage":-1, "stage_label":"调优中止", "done":done, "total":total,
-                        "error": msg, "finished": unix_secs(), "best_tps": best_tps}));
-                    return;
-                }
+        let mut reps: Vec<f64> = vec![];
+        let mut last = String::new();
+        if ready {
+            for _ in 0..3 {
+                let b = bench_decode(&url, 160).await;
+                let tps = b["decode_tps"].as_f64().unwrap_or(0.0);
+                if b["ok"].as_bool() == Some(true) && tps > 0.0 { reps.push(tps); }
+                else { last = b["say"].as_str().unwrap_or("实例没有返回内容").to_string(); }
             }
-            if bench["ok"].as_bool().unwrap_or(false) && tps > best_tps { best_tps = tps; best = trial.clone(); }
-            cur = trial;
+        } else { last = "启动超时".to_string(); }
+        reps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let tps = if reps.is_empty() { 0.0 } else { reps[reps.len() / 2] };
+        let ok = !reps.is_empty();
+        let bench = json!({"ok": ok, "decode_tps": tps, "reps": reps, "say": last});
+        history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench,"candidate":ci+1}));
+        log!(format!("    → {} 次实测，中位 {:.1} tok/s", reps.len(), tps));
+        if ok {
+            fails = 0;
+        } else {
+            fails += 1;
+            last_err = last;
+            if fails >= 3 {
+                let msg = format!("连续 {} 个候选启动/测速失败，调优中止：{}", fails, last_err);
+                log!(msg.clone());
+                diag::record("tune", &msg);
+                upd!(json!({"phase":"done", "stage":-1, "stage_label":"调优中止", "done":done, "total":total,
+                    "error": msg, "finished": unix_secs(), "best_tps": best_tps}));
+                return;
+            }
         }
-        idx = end;
+        if ok && tps > best_tps { best_tps = tps; best = trial.clone(); }
+        cur = trial;
     }
 
     // 恢复最优配置并启动（收尾阶段：界面要能看到在做什么）
@@ -2645,7 +2645,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     tokio::time::sleep(Duration::from_millis(400)).await;
     let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
     upd!(json!({"stage": 10, "stage_label": "应用最优配置", "current": "应用最优配置并拉起实例…"}));
-    log!("应用最优配置，等待实例就绪（最多 3 分钟）；不再做 AI 复测，最终值取候选实测最好成绩".to_string());
+    log!("应用最优配置，等待实例就绪（最多 3 分钟）…".to_string());
     let ready = wait_health(&url, 180).await;
     if !ready { log!("实例 3 分钟内没有就绪；配置已写入，最终值沿用候选最好成绩".to_string()); }
     // 引擎级最终实测（不经过 AI）：保存最优参数、重启后真实测一次
