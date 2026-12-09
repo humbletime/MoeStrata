@@ -74,14 +74,22 @@ pub fn plan(p: &ModelProfile, h: &Hardware, engine: &str) -> Value {
     };
 
     let mut cands: Vec<Value> = vec![];
-    let ub = if engine == "prism" || engine == "llamacpp" { vec!["256","512","1024"] } else { vec![] };
+    let ub = if p.basalt { vec!["128","256"] }
+        else if engine == "prism" || engine == "llamacpp" { vec!["256","512","1024"] }
+        else { vec![] };
     for v in ub { cands.push(json!({"field":"ubatch","value":v,"why":"预填批大小，越大预填越快但吃显存"})); }
+    if p.basalt {
+        for v in ["512","1024"] { cands.push(json!({"field":"batch","value":v,"why":"逻辑批大小；过大在低显存上会增加峰值"})); }
+    }
     let threads = [8u64, 12, 16].iter().map(|v| v.to_string()).filter(|v| v.parse::<u64>().unwrap_or(0) <= h.cores).collect::<Vec<_>>();
     for v in threads { cands.push(json!({"field":"threads","value":v,"why":"CPU 线程；MoE 解码主要吃 GPU，线程过多反而抢占"})); }
     if !fits {
         for v in ["8","12","16","20"].iter() { cands.push(json!({"field":"ncmoe","value":v,"why":"专家层留内存的层数，换取显存余量"})); }
+    } else if p.moe && p.basalt {
+        for v in ["8","16"].iter() { cands.push(json!({"field":"ncmoe","value":v,"why":"MoE 专家层留内存，换取更多 KV/上下文显存"})); }
     }
-    for v in ["int8","q8_0"] { cands.push(json!({"field":"kv","value":v,"why":"KV 精度；低精度省显存、长上下文更稳"})); }
+    let kvs: Vec<&str> = if p.basalt { vec!["fp8","int8","k8v4"] } else { vec!["int8","q8_0"] };
+    for v in kvs { cands.push(json!({"field":"kv","value":v,"why":"KV 精度；低精度省显存、长上下文更稳"})); }
     if p.has_mtp || engine == "prism" {
         for v in ["1","2","3","4"] { cands.push(json!({"field":"spec","value":v,"why":"MTP 草稿深度：2–3 通常最优，过深接受率下降"})); }
     }

@@ -2562,7 +2562,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         if trials.iter().any(|(a, b)| a == &f && b == &v) { continue; }
         trials.push((f, v)); ai_added += 1;
     }
-    if hw.vram_gb > 0.0 && hw.vram_gb < 20.0 && trials.len() > 6 { trials.truncate(6); }
+    if hw.vram_gb > 0.0 && hw.vram_gb < 20.0 && trials.len() > 8 { trials.truncate(8); }
     let total: usize = trials.len();
     let stage_names = json!([
         "思考：分析模型与候选","第 1 轮：多参数实测","第 2 轮：多参数实测","第 3 轮：多参数实测",
