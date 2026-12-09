@@ -1797,9 +1797,9 @@ async fn api_advisor_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(
 
 // ---------------------------------------------------------------- AI 辅助深度调优
 
-/// 喂给 AI 的「引擎运行规则」：basalt 0.5.7 的配置面与硬约束
+/// 喂给 AI 的「引擎运行规则」：basalt 的配置面与硬约束
 fn ai_engine_rules() -> String {
-    r#"basalt 0.5.7 配置（version 2）：
+    r#"basalt 配置（version 2，版本以实际安装为准）：
 - models[]：model、alias、gpu（0/1/0,1/all）、gpu-mode（peer|split|tensor，仅 ≥2 卡可用）、
   kv（fp8|int8|q4_0|k8v4，按架构支持）、max-context、vision（off|dynamic|cpu|gpu0/gpu1）、fit-max-tokens、parallel。
 - engine：idle-sleep、resident-experts、vram-reserve-mib、resident-budget-gib、ram-reserve-mib、
@@ -2729,7 +2729,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
             "present": en["present"], "kind": en["kind"], "bytes": en["bytes"],
             "rows": en["rows"], "row_bytes": row_bytes, "policy": best.memory_table,
             "calls_est": calls_est, "read_mib_s_est": read_est,
-            "note": "basalt 0.5.7 的 /metrics 不暴露 PLE 计数；调用数与读取速度按 16 行/token 估算"
+            "note": "basalt 的 /metrics 不暴露 PLE 计数；调用数与读取速度按 16 行/token 估算"
         }
     });
     let _ = std::fs::write(dir.join(format!("{id}-report-{stamp}.json")),
