@@ -5344,13 +5344,8 @@ async fn agent_exec_in(app: &Arc<App>, perm: &str, name: &str, args: &Value, ws:
 async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatReq) -> Response {
     let perm = if req.adv_perm.is_empty() { "read".to_string() } else { req.adv_perm.clone() };
     let tools = agent_tools(&perm, req.adv_web);
-    let system = "你是运行在用户本机 MoeStrata 中的模型。用户已授予高级权限（只读）：\n\
-        - 可用 fs_list / fs_read 读取用户目录与 /data 下的文件，重点是模型目录与下载目录；\n\
-        - 可用 moe_status 查询 MoeStrata 的实例、调优、记忆表状态；\n\
-        - 只能读，不能写文件、不能执行命令；不要臆造文件内容，查不到就直说。\n\
-        需要事实时先调用工具，再回答。";
-    let mut msgs: Vec<Value> = vec![json!({"role":"system","content":system})];
-    msgs.extend(req.messages.iter().cloned());
+    // 不注入 MoeStrata 人设/规则提示词；只保留用户自己的消息，避免模型注意力被系统提示带偏。
+    let mut msgs: Vec<Value> = req.messages.clone();
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap();
     let mut events: Vec<Value> = vec![];
     let mut content = String::new();

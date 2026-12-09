@@ -93,7 +93,8 @@ function create() {
     }
   });
   const __ui = (process.env.LM_AGENT_URL || `http://127.0.0.1:${PORT}/`) + '?ui=' + Date.now();
-  win.webContents.session.clearCache().catch(() => {}).finally(() => win.loadURL(__ui));
+  // 备份见 main.js.bak-clearCache-2026-12-10；不再清缓存，避免刷新掉本地设置/登录态
+  win.loadURL(__ui);
   win.webContents.on('did-finish-load', () => {
     try {
       const code = fs.readFileSync(path.join(__dirname, 'winctl-fallback.js'), 'utf8');
