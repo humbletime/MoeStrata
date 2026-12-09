@@ -4770,6 +4770,31 @@ async function dlBind(){
   };
 }
 
+async function buildEngineSource(id){
+  const r=await j('/api/engines/source/build',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
+  if(!r.ok){ toast(r.say||'启动失败','err'); return; }
+  openSheet(`<h3>拉源码并编译 · ${esc(id)}</h3>
+    <div class="sub">后台执行 git clone/pull + cmake/pip 构建；关闭窗口不会中断。</div>
+    <div class="dt-line" style="margin-top:10px"><span class="spinner"></span><b id="bd_cur">构建中…</b><span class="mut" id="bd_eta"></span></div>
+    <pre id="bd_log" style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:11px;margin-top:10px"></pre>
+    <div class="sheet-foot"><button class="btn" onclick="closeSheet()">后台运行，关闭</button></div>`,680);
+  const t0=Date.now(); let done=false;
+  const tick=async()=>{
+    if(done) return;
+    const st=await j('/api/engines/source/build/status?id='+encodeURIComponent(id)).catch(()=>null);
+    if(!st) return;
+    const cur=document.querySelector('#bd_cur'), eta=document.querySelector('#bd_eta'), log=document.querySelector('#bd_log');
+    if(eta) eta.textContent='已用 '+Math.round((Date.now()-t0)/1000)+'s';
+    if(cur) cur.textContent=st.status?.say||'构建中…';
+    if(log) log.textContent=st.log_tail||'';
+    if(st.status?.phase==='done'||st.status?.phase==='failed'){
+      done=true; const sp=document.querySelector('.sheet .spinner'); if(sp) sp.remove();
+      toast(st.status.phase==='done'?'编译完成':'编译失败', st.status.phase==='done'?'ok':'err'); return;
+    }
+    setTimeout(tick,1500);
+  };
+  setTimeout(tick,800);
+}
 async function engAssets(id){
   if(ENG_STATE.assets[id]) return ENG_STATE.assets[id];
   const d = await j('/api/engines/'+id+'/assets');
@@ -4950,7 +4975,7 @@ async function renderEngines(){
               <button class="btn sm" data-dl="${esc(id)}" data-url="${esc(a.url)}" data-name="${esc(a.name)}">下载</button>
               ${hasUpdate?`<button class="btn sm pri" data-dlu="${esc(id)}" data-url="${esc(a.url)}" data-name="${esc(a.name)}" style="margin-left:6px">更新</button>`:''}
             </td></tr>`).join('')}</tbody></table>`
-: (d.source_only ? `<div class="empty-inline">该版本上游只发布源码，没有预编译二进制包。<br><a class="btn sm" style="margin-top:8px" href="${esc(d.source_url||'')}" target="_blank" rel="noreferrer">下载源码包</a> <span class="mut" style="margin-left:8px">或用上方「拉源码」编译</span></div>` : '<div class="empty-inline">这个平台没有对应包，换个系统或架构看看。</div>')}
+: (d.source_only ? `<div class="empty-inline">该版本上游只发布源码，没有预编译二进制包。<br><a class="btn sm" style="margin-top:8px" href="${esc(d.source_url||'')}" target="_blank" rel="noreferrer">下载源码包</a> <button class="btn sm" style="margin-left:8px" onclick="buildEngineSource('${esc(id)}')">拉源码并编译</button></div>` : '<div class="empty-inline">这个平台没有对应包，换个系统或架构看看。</div>')}
         <div id="eng_prog_${esc(id)}"></div>
         <div id="eng_inst_${esc(id)}"></div>`;
       box.querySelectorAll('[data-dl]').forEach(b2=>b2.onclick=async()=>{

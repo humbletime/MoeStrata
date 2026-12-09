@@ -369,6 +369,64 @@ async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<Strin
                 "installed_file": installed_file}))
 }
 
+async fn api_engine_build(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
+        return Json(json!({"ok": false, "say": "没有这个引擎"}));
+    };
+    let base = install::engines_root().join(&id);
+    let src = base.join("src");
+    let log = base.join("build.log");
+    let status_p = base.join("build-status.json");
+    let _ = std::fs::create_dir_all(&base);
+    let repo = def.repo.clone();
+    let script = format!(r#"set -e
+cd '{src}'
+if [ ! -d .git ]; then
+  echo '== 克隆源码 =='
+  git clone --depth 1 'https://github.com/{repo}.git' .
+fi
+if [ -f CMakeLists.txt ]; then
+  echo '== CMake 配置 =='
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+  echo '== 编译 =='
+  cmake --build build -j"$(nproc)"
+elif [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+  echo '== Python 环境 =='
+  python3 -m venv .venv
+  .venv/bin/pip install -U pip
+  if [ -f pyproject.toml ]; then .venv/bin/pip install -e .; else .venv/bin/pip install -r requirements.txt; fi
+else
+  echo '没有识别到 CMakeLists.txt / pyproject.toml / requirements.txt'; exit 2
+fi
+echo '== 完成 =='
+"#, src = src.display(), repo = repo);
+    let _ = std::fs::write(&status_p, json!({"phase":"running","say":"构建中","started":unix_secs()}).to_string());
+    let log2 = log.clone(); let status2 = status_p.clone();
+    tokio::spawn(async move {
+        let out = tokio::process::Command::new("sh").arg("-c").arg(script)
+            .stdout(std::process::Stdio::from(std::fs::File::create(&log2).unwrap()))
+            .stderr(std::process::Stdio::from(std::fs::OpenOptions::new().append(true).open(&log2).unwrap()))
+            .status().await;
+        let ok = out.map(|s| s.success()).unwrap_or(false);
+        let _ = std::fs::write(&status2, json!({"phase": if ok {"done"} else {"failed"},
+            "say": if ok {"编译完成，产物在源码目录/build 或 .venv"} else {"编译失败，看日志"},
+            "finished": unix_secs()}).to_string());
+    });
+    Json(json!({"ok": true, "say": "已在后台开始拉源码并编译", "log": log.to_string_lossy()}))
+}
+
+async fn api_engine_build_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").map(|s| s.as_str()).unwrap_or("");
+    let base = install::engines_root().join(id);
+    let st = std::fs::read_to_string(base.join("build-status.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"phase":"idle"}));
+    let tail = std::fs::read_to_string(base.join("build.log")).ok()
+        .map(|t| t.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    Json(json!({"ok": true, "status": st, "log_tail": tail}))
+}
+
 async fn api_engine_source(Json(body): Json<Value>) -> Json<Value> {
     let id = body["id"].as_str().unwrap_or("").to_string();
     let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
@@ -5631,6 +5689,8 @@ async fn main() -> Result<()> {
         .route("/api/engines/storage", get(api_engines_storage).post(api_engines_storage_set))
         .route("/api/engines/install/status", get(api_install_status))
         .route("/api/engines/source", post(api_engine_source))
+        .route("/api/engines/source/build", post(api_engine_build))
+        .route("/api/engines/source/build/status", get(api_engine_build_status))
         .route("/api/engines/source/status", get(api_engine_source_status))
         .route("/api/engines/installed", get(api_installed))
         .route("/api/system", get(api_system))
