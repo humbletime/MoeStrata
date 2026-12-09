@@ -401,6 +401,19 @@ elif [ -f pyproject.toml ] || [ -f requirements.txt ] || [ -f setup.py ]; then
   else .venv/bin/pip install -r requirements.txt; fi
 elif [ -f forge.toml ]; then
   echo '== Forge 构建 =='
+  if ! command -v forge >/dev/null 2>&1 && [ ! -x "{base}/toolchain/march/bin/forge" ]; then
+    echo '== 自动安装 March/forge（预编译包）=='
+    TAG=$(curl -s https://github.com/march-language/march/releases.atom | grep -o 'Repository/[0-9]*/v[^<]*' | head -1 | sed 's#.*/##')
+    ARCH=linux-x86_64
+    [ "$(uname -m)" = "aarch64" ] && ARCH=linux-aarch64
+    mkdir -p '{base}/toolchain'
+    curl -L --fail --retry 4 -o /tmp/march-forge.tar.gz "https://github.com/march-language/march/releases/download/$TAG/march-$TAG-$ARCH.tar.gz"
+    tar -xzf /tmp/march-forge.tar.gz -C '{base}/toolchain'
+  fi
+  FORGE=$(command -v forge || find '{base}/toolchain' -name forge -type f 2>/dev/null | head -1)
+  if [ -z "$FORGE" ]; then echo 'forge 安装失败'; exit 2; fi
+  export PATH="$(dirname "$FORGE"):$PATH"
+  echo "使用 forge: $FORGE"
   forge build --release
 elif [ -f Cargo.toml ]; then
   echo '== Cargo 构建 =='
