@@ -362,8 +362,10 @@ async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<Strin
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["file"].as_str().map(|s| s.to_string()))
         .unwrap_or_default();
+    let source_url = format!("https://github.com/{}/archive/refs/tags/{}.tar.gz", def.repo, tag);
     Json(json!({"ok": true, "tag": tag, "repo": def.repo, "count": assets.len(),
                 "os": by_os.keys().cloned().collect::<Vec<_>>(), "assets": assets,
+                "source_only": assets.is_empty(), "source_url": source_url,
                 "installed_file": installed_file}))
 }
 

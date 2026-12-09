@@ -4950,7 +4950,7 @@ async function renderEngines(){
               <button class="btn sm" data-dl="${esc(id)}" data-url="${esc(a.url)}" data-name="${esc(a.name)}">下载</button>
               ${hasUpdate?`<button class="btn sm pri" data-dlu="${esc(id)}" data-url="${esc(a.url)}" data-name="${esc(a.name)}" style="margin-left:6px">更新</button>`:''}
             </td></tr>`).join('')}</tbody></table>`
-        :'<div class="empty-inline">这个平台没有对应包，换个系统或架构看看。</div>'}
+: (d.source_only ? `<div class="empty-inline">该版本上游只发布源码，没有预编译二进制包。<br><a class="btn sm" style="margin-top:8px" href="${esc(d.source_url||'')}" target="_blank" rel="noreferrer">下载源码包</a> <span class="mut" style="margin-left:8px">或用上方「拉源码」编译</span></div>` : '<div class="empty-inline">这个平台没有对应包，换个系统或架构看看。</div>')}
         <div id="eng_prog_${esc(id)}"></div>
         <div id="eng_inst_${esc(id)}"></div>`;
       box.querySelectorAll('[data-dl]').forEach(b2=>b2.onclick=async()=>{
