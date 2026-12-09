@@ -5123,6 +5123,32 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        diag::record("gateway", &format!("{} max_tokens={} body={}", code, body["max_tokens"], text.chars().take(500).collect::<String>()));
+        if text.to_lowercase().contains("context") || text.contains("CONTEXT_WINDOW") {
+            // 引擎的上下文估算和网关不一致时，安全重试：只留最近消息并限制输出
+            let mut b2 = body.clone();
+            if let Some(arr) = b2["messages"].as_array_mut() {
+                let mut keep: Vec<Value> = vec![];
+                if arr.first().map(|m| m["role"].as_str() == Some("system")).unwrap_or(false) { keep.push(arr[0].clone()); }
+                let mut chars: u64 = 0;
+                for m in arr.iter().rev() {
+                    if keep.len() > 1 && m["role"].as_str() == Some("system") { continue; }
+                    let c = m["content"].as_str().map(|x| x.chars().count() as u64).unwrap_or(0);
+                    if chars + c > 12000 && keep.len() > 1 { break; }
+                    chars += c; keep.push(m.clone());
+                    if keep.len() >= 8 { break; }
+                }
+                // 保持原顺序：system 在前，其余按最近优先反转回来
+                let sys = if keep.first().map(|m| m["role"].as_str() == Some("system")).unwrap_or(false) { Some(keep.remove(0)) } else { None };
+                keep.reverse();
+                if let Some(s) = sys { keep.insert(0, s); }
+                b2["messages"] = json!(keep);
+            }
+            b2["max_tokens"] = json!(4096);
+            if let Ok(r2) = cli.post(&url).json(&b2).send().await {
+                if r2.status().is_success() { return stream_out(r2, 12).await; }
+            }
+        }
         return (code, Json(json!({"error": text}))).into_response();
     }
 
