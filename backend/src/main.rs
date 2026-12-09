@@ -17,6 +17,7 @@ use futures_util::StreamExt;
 use tokio::{process::Child, sync::Mutex};
 
 mod advisor;
+mod diag;
 mod assets;
 mod paths;
 mod engines;
@@ -1540,6 +1541,25 @@ async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> 
     res
 }
 
+async fn api_file_preview(Query(q): Query<HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    let p = std::path::Path::new(&path);
+    if !agent_path_ok(p) { return (StatusCode::FORBIDDEN, "forbidden").into_response(); }
+    let Ok(bytes) = std::fs::read(p) else { return (StatusCode::NOT_FOUND, "not found").into_response(); };
+    let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+    let ct = match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "gif" => "image/gif",
+        "mp4" => "video/mp4", "webm" => "video/webm",
+        _ => "text/plain; charset=utf-8",
+    };
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn api_file(Query(q): Query<HashMap<String, String>>) -> Response {
     let path = q.get("path").cloned().unwrap_or_default();
     let p = std::path::Path::new(&path);
@@ -1555,6 +1575,141 @@ async fn api_file(Query(q): Query<HashMap<String, String>>) -> Response {
     };
     Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, ct)
         .body(Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn path_allowed(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy();
+    (s.starts_with("/home/") || s.starts_with("/data/"))
+        && !s.contains("/.") 
+}
+async fn api_fs_browse(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
+    let raw = q.get("path").cloned().filter(|x| !x.is_empty()).unwrap_or(home);
+    let Ok(canon) = std::path::Path::new(&raw).canonicalize() else {
+        return Json(json!({"ok": false, "say": "文件夹不存在"}));
+    };
+    if !path_allowed(&canon) {
+        return Json(json!({"ok": false, "say": "只能选择 /home 或 /data 下的文件夹"}));
+    }
+    let mut dirs: Vec<Value> = vec![];
+    if let Ok(rd) = std::fs::read_dir(&canon) {
+        let mut items: Vec<(String, std::path::PathBuf)> = vec![];
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') { continue; }
+            if e.path().is_dir() { items.push((name, e.path())); }
+        }
+        items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        for (name, path) in items.into_iter().take(200) {
+            dirs.push(json!({"name": name, "path": path.to_string_lossy()}));
+        }
+    }
+    Json(json!({"ok": true, "path": canon.to_string_lossy(),
+        "parent": canon.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "name": canon.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "dirs": dirs}))
+}
+async fn api_fs_mkdir(Json(b): Json<Value>) -> Json<Value> {
+    let parent = b["parent"].as_str().unwrap_or("");
+    let name = b["name"].as_str().unwrap_or("").trim();
+    let Ok(canon) = std::path::Path::new(parent).canonicalize() else {
+        return Json(json!({"ok": false, "say": "父目录不存在"}));
+    };
+    if !path_allowed(&canon) || !canon.is_dir() { return Json(json!({"ok": false, "say": "只能在这里建文件夹"})); }
+    if name.is_empty() || name.contains('/') || name.contains("..") || name.starts_with('.') {
+        return Json(json!({"ok": false, "say": "名字不合法"}));
+    }
+    let p = canon.join(name);
+    if p.exists() { return Json(json!({"ok": false, "say": "同名文件或文件夹已存在"})); }
+    match std::fs::create_dir(&p) {
+        Ok(_) => Json(json!({"ok": true, "path": p.to_string_lossy(), "name": name})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+async fn api_workspace_link(Json(b): Json<Value>) -> Json<Value> {
+    let raw = b["path"].as_str().unwrap_or("");
+    let Ok(canon) = std::path::Path::new(raw).canonicalize() else {
+        return Json(json!({"ok": false, "say": "文件夹不存在"}));
+    };
+    if !canon.is_dir() { return Json(json!({"ok": false, "say": "不是文件夹"})); }
+    if !path_allowed(&canon) { return Json(json!({"ok": false, "say": "只能选择 /home 或 /data 下的文件夹"})); }
+    let root = crate::paths::home().join("workspace");
+    let _ = std::fs::create_dir_all(&root);
+    if canon.starts_with(&root) { return Json(json!({"ok": false, "say": "不能把工作区自己当作工作区"})); }
+    let name: String = canon.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name: String = name.replace('/', "").replace('\\', "").chars().take(60).collect();
+    if name.is_empty() { return Json(json!({"ok": false, "say": "文件夹名不可用"})); }
+    let link = root.join(&name);
+    if link.exists() {
+        let same = link.canonicalize().map(|c| c == canon).unwrap_or(false);
+        if same { return Json(json!({"ok": true, "name": name, "path": link.to_string_lossy()})); }
+        return Json(json!({"ok": false, "say": format!("已存在同名工作区「{name}」，请换一个文件夹或先删掉旧工作区")}));
+    }
+    #[cfg(unix)]
+    {
+        if let Err(e) = std::os::unix::fs::symlink(&canon, &link) {
+            return Json(json!({"ok": false, "say": e.to_string()}));
+        }
+    }
+    #[cfg(not(unix))]
+    { return Json(json!({"ok": false, "say": "当前平台暂不支持链接文件夹"})); }
+    Json(json!({"ok": true, "name": name, "path": link.to_string_lossy(), "target": canon.to_string_lossy()}))
+}
+async fn api_workspaces() -> Json<Value> {
+    let root = crate::paths::home().join("workspace");
+    let _ = std::fs::create_dir_all(&root);
+    let mut list = vec![json!({"name": "默认工作区", "path": root.to_string_lossy()})];
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let mut names: Vec<String> = rd.flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        for n in names {
+            list.push(json!({"name": n, "path": root.join(&n).to_string_lossy()}));
+        }
+    }
+    Json(json!({"ok": true, "root": root.to_string_lossy(), "workspaces": list}))
+}
+async fn api_workspace_create(Json(body): Json<Value>) -> Json<Value> {
+    let name = body["name"].as_str().unwrap_or("").trim().to_string();
+    if name.is_empty() || name.contains('/') || name.contains("..") { return Json(json!({"ok": false, "say": "名字不合法"})); }
+    let p = crate::paths::home().join("workspace").join(&name);
+    match std::fs::create_dir_all(&p) {
+        Ok(_) => Json(json!({"ok": true, "name": name, "path": p.to_string_lossy()})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+async fn api_workspace_list(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let root = crate::paths::home().join("workspace");
+    let _ = std::fs::create_dir_all(&root);
+    let ws = q.get("ws").cloned().unwrap_or_default();
+    if ws.contains('/') || ws.contains("..") || ws.contains('\\') {
+        return Json(json!({"ok": false, "say": "工作区名不合法"}));
+    }
+    let base = if ws.is_empty() || ws == "默认工作区" { root.clone() } else { root.join(&ws) };
+    let _ = std::fs::create_dir_all(&base);
+    let mut out = vec![];
+    fn walk(dir: &std::path::Path, base: &std::path::Path, depth: usize, out: &mut Vec<Value>) {
+        if depth > 3 || out.len() > 300 { return; }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path(); let md = e.metadata().ok();
+            if let Some(m) = &md {
+                let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string();
+                if m.is_dir() {
+                    out.push(json!({"name": e.file_name().to_string_lossy(), "path": p.to_string_lossy(), "rel": rel, "dir": true}));
+                    if depth < 3 { walk(&p, base, depth + 1, out); }
+                } else {
+                    out.push(json!({"name": e.file_name().to_string_lossy(), "path": p.to_string_lossy(), "rel": rel, "dir": false, "bytes": m.len()}));
+                }
+            }
+        }
+    }
+    walk(&base, &base, 0, &mut out);
+    let dirs: Vec<String> = std::fs::read_dir(&root).ok().map(|rd| rd.flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    Json(json!({"ok": true, "root": base.to_string_lossy(), "ws": if ws.is_empty() { "默认工作区".to_string() } else { ws }, "items": out, "dirs": dirs}))
 }
 
 async fn api_system_live(State(app): State<Arc<App>>) -> Json<Value> {
@@ -2076,6 +2231,10 @@ async fn bench_decode(url: &str, n: u64) -> Value {
     let resp = match cli.post(format!("{}/v1/chat/completions", url.trim_end_matches('/'))).json(&body).send().await {
         Ok(r) => r, Err(e) => return json!({"ok": false, "say": e.to_string()}),
     };
+    if !resp.status().is_success() {
+        let st = resp.status(); let t = resp.text().await.unwrap_or_default();
+        return json!({"ok": false, "say": format!("HTTP {}：{}", st, t.chars().take(160).collect::<String>())});
+    }
     let mut first=None; let mut chars=0usize; let mut dec: Option<f64> = None; let mut pre: Option<f64> = None;
     let mut up = resp.bytes_stream();
     while let Some(chunk) = up.next().await {
@@ -2287,6 +2446,15 @@ async fn api_deep_tune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, 
     Json(json!({"ok":true,"started":true}))
 }
 
+async fn stop_other_instances(app: &Arc<App>, keep: &str) {
+    let list = app.instances.lock().await.clone();
+    for i in list {
+        if i.id != keep && !i.url.is_empty() {
+            let _ = api_stop(State(app.clone()), AxPath(i.id.clone())).await;
+        }
+    }
+}
+
 async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai_candidates: Vec<Value>) {
     let url = inst0.url.clone();
     let dir = paths::home().join("tuning"); let _ = std::fs::create_dir_all(&dir);
@@ -2315,6 +2483,9 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     }
 
     if mem { setup_memory_table(&app, &id, &inst0).await; }
+    // 低显存设备：先停掉其他实例，给调优模型腾出显存/内存
+    stop_other_instances(&app, &id).await;
+    log!("已停止其他运行中的实例，为调优释放显存/内存".to_string());
 
     // 实例可能刚拉起：先等健康，避免基线直接失败成 0
     if !wait_health(&url, 45).await {
@@ -2322,8 +2493,14 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     }
     let base_bench = bench_decode(&url, 160).await;
     let base_tps = base_bench["decode_tps"].as_f64().unwrap_or(0.0);
-    if base_bench["ok"].as_bool() != Some(true) {
-        log!(format!("基线测速失败：{}", base_bench["say"].as_str().unwrap_or("实例没答话")));
+    if base_bench["ok"].as_bool() != Some(true) || base_tps <= 0.0 {
+        let say = base_bench["say"].as_str().unwrap_or("实例没有返回内容").to_string();
+        log!(format!("基线测速失败：{}", say));
+        diag::record("tune", &format!("{} 基线测速失败：{}", id, say));
+        upd!(json!({"phase":"done", "stage":-1, "stage_label":"基线失败", "done":0, "total":0,
+            "error": format!("基线测速失败：{}", say), "finished": unix_secs(),
+            "baseline_tps": base_tps, "best_tps": base_tps}));
+        return;
     }
     let _ = std::fs::write(dir.join(format!("{id}-baseline-{stamp}.json")),
         serde_json::to_string_pretty(&json!({"instance": inst0, "bench": base_bench})).unwrap_or_default());
@@ -2359,6 +2536,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         if trials.iter().any(|(a, b)| a == &f && b == &v) { continue; }
         trials.push((f, v)); ai_added += 1;
     }
+    if hw.vram_gb > 0.0 && hw.vram_gb < 20.0 && trials.len() > 4 { trials.truncate(4); }
     let total: usize = trials.len();
     let stage_names = json!([
         "思考：分析模型与候选","第 1 轮：多参数实测","第 2 轮：多参数实测","第 3 轮：多参数实测",
@@ -2375,6 +2553,8 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let mut cur = inst0.clone();
     let mut history: Vec<Value> = vec![json!({"stage":"baseline","value":"当前配置","bench":base_bench})];
     let mut done = 0usize;
+    let mut fails = 0usize;
+    let mut last_err = String::new();
     let per_round = ((total + 6) / 7).max(1);
     let mut idx = 0usize;
     for round in 0..7usize {
@@ -2399,10 +2579,28 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
         let ready = wait_health(&url, 150).await;
-        let bench = if ready { bench_best(&url, 160, 2).await } else { json!({"ok":false,"say":"启动超时"}) };
+        let mut bench = if ready { bench_best(&url, 160, 2).await } else { json!({"ok":false,"say":"启动超时"}) };
+        if bench["ok"].as_bool() != Some(true) || bench["decode_tps"].as_f64().unwrap_or(0.0) <= 0.0 {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            bench = bench_decode(&url, 160).await;
+        }
         let tps = bench["decode_tps"].as_f64().unwrap_or(0.0);
         history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench}));
         log!(format!("    → {}", if bench["ok"].as_bool().unwrap_or(false) { format!("{:.1} tok/s", tps) } else { "失败".into() }));
+            if bench["ok"].as_bool().unwrap_or(false) && tps > 0.0 {
+                fails = 0;
+            } else {
+                fails += 1;
+                last_err = bench["say"].as_str().unwrap_or("实例没有返回内容").to_string();
+                if fails >= 3 {
+                    let msg = format!("连续 {} 个候选启动/测速失败，调优中止：{}", fails, last_err);
+                    log!(msg.clone());
+                    diag::record("tune", &msg);
+                    upd!(json!({"phase":"done", "stage":-1, "stage_label":"调优中止", "done":done, "total":total,
+                        "error": msg, "finished": unix_secs(), "best_tps": best_tps}));
+                    return;
+                }
+            }
             if bench["ok"].as_bool().unwrap_or(false) && tps > best_tps { best_tps = tps; best = trial.clone(); }
             cur = trial;
         }
@@ -2420,11 +2618,11 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let _ = api_stop(State(app.clone()), AxPath(id.clone())).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
-    upd!(json!({"stage": 10, "stage_label": "重启并最终实测", "current": "重启并最终实测…"}));
-    log!("实例重启中，等待健康检查（最多 3 分钟）…".to_string());
+    upd!(json!({"stage": 10, "stage_label": "应用最优配置", "current": "应用最优配置并拉起实例…"}));
+    log!("应用最优配置，等待实例就绪（最多 3 分钟）；不再做 AI 复测，最终值取候选实测最好成绩".to_string());
     let ready = wait_health(&url, 180).await;
-    if !ready { log!("实例 3 分钟内没有就绪；沿用候选里最好的成绩".to_string()); }
-    let final_tps = if ready { bench_best(&url, 160, 3).await } else { json!({"ok":false}) };
+    if !ready { log!("实例 3 分钟内没有就绪；配置已写入，可稍后手动启动".to_string()); }
+    let final_tps = json!({"ok": ready, "decode_tps": best_tps, "skipped_final_bench": true});
     upd!(json!({"stage": 11, "stage_label": "生成报告", "current": "生成报告…"}));
     let ft = final_tps["decode_tps"].as_f64().unwrap_or(best_tps);
     let _ = std::fs::write(dir.join(format!("{id}-deep-{stamp}.json")),
@@ -2581,7 +2779,10 @@ async fn api_session_create(Json(b): Json<Value>) -> Json<Value> {
 }
 async fn api_session_get(AxPath(id): AxPath<String>) -> Json<Value> {
     match sessions::get(&id) {
-        Some(s) => Json(json!({"ok": true, "session": s})),
+        Some(mut s) => {
+            s.files.retain(|p| std::path::Path::new(p).exists());
+            Json(json!({"ok": true, "session": s}))
+        }
         None => Json(json!({"ok": false, "say": "没有这个会话"})),
     }
 }
@@ -2594,6 +2795,28 @@ async fn api_installed(Query(q): Query<HashMap<String, String>>) -> Json<Value> 
     Json(install::list_installed(q.get("engine").map(|s| s.as_str()).unwrap_or("")))
 }
 
+fn pid_for_port(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("ss").args(["-ltnp"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let needle = format!(":{port} ");
+    for line in text.lines() {
+        if !line.contains(&needle) { continue; }
+        let Some(i) = line.find("pid=") else { continue };
+        let digits: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(pid) = digits.parse::<u32>() { return Some(pid); }
+    }
+    None
+}
+fn proc_start_epoch(pid: u32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit(')').next()?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let ticks: u64 = fields.get(19)?.parse().ok()?; // field 22 overall = starttime
+    let sys = std::fs::read_to_string("/proc/stat").ok()?;
+    let btime: u64 = sys.lines().find(|l| l.starts_with("btime "))?
+        .split_whitespace().nth(1)?.parse().ok()?;
+    Some(btime as f64 + ticks as f64 / 100.0)
+}
 async fn api_instances(State(app): State<Arc<App>>) -> Json<Value> {
     let list = app.instances.lock().await.clone();
     let mut out = vec![];
@@ -2601,7 +2824,9 @@ async fn api_instances(State(app): State<Arc<App>>) -> Json<Value> {
         let h = if m.url.is_empty() { json!({"status": "unset"}) } else { health_of(&m.url).await };
         let alive = h["status"].as_str().map(|s| s == "ok").unwrap_or(false)
             || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
+        let started = if alive { pid_for_port(m.port).and_then(proc_start_epoch) } else { None };
         out.push(json!({
+            "started": started,
             "id": m.id, "name": m.name, "engine": m.engine, "url": m.url, "model": m.model_file,
             "port": m.port, "ctx": m.ctx, "maxTokens": m.max_tokens, "gpu": m.gpu, "gpu_mode": m.gpu_mode,
             "kv": m.kv, "ncmoe": m.ncmoe, "batch": m.batch, "ubatch": m.ubatch, "threads": m.threads,
@@ -3468,7 +3693,153 @@ fn cache_key(body: &Value, headers: &HeaderMap) -> String {
     format!("ms-{}", &hex[..24])
 }
 
+// ---------------------------------------------------------------- 团队实时事件总线
+fn live_tx() -> &'static tokio::sync::broadcast::Sender<Value> {
+    static TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<Value>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(1024).0)
+}
+fn live_emit(v: Value) { let _ = live_tx().send(v); }
+/// 外部客户端（DSH 等）没有会话 id 时，用 system+首条 user 做稳定指纹。
+fn looks_meta_title(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() { return true; }
+    if t.starts_with("<acp") || t.starts_with("Attached image") || t.starts_with("Tool result")
+        || t.starts_with("Current runtime context") || t.starts_with("The approval policy")
+        || t.starts_with("Time sampled") || t.starts_with("Elapsed since") {
+        return true;
+    }
+    let first = t.split_whitespace().next().unwrap_or("");
+    first.len() > 1 && first.starts_with('m') && first[1..].chars().all(|c| c.is_ascii_digit())
+}
+/// 去掉 harness 注入的元信息（<acp ...>、时间戳行），只留真正的用户文本。
+fn clean_user_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        if ch == '<' { depth += 1; continue; }
+        if ch == '>' && depth > 0 { depth -= 1; continue; }
+        if depth == 0 { out.push(ch); }
+    }
+    let mut keep = String::new();
+    for line in out.lines() {
+        let l = line.trim();
+        if l.is_empty() { continue; }
+        if l.starts_with("Time sampled") || l.starts_with("Elapsed since") { continue; }
+        keep.push_str(l); keep.push('\n');
+    }
+    keep.trim().chars().take(60).collect()
+}
+fn conv_key(body: &Value) -> String {
+    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+    // 只锚定 system + 第一条真正的用户任务；时间/运行时上下文每一轮都在变，
+    // 拿它们做哈希会导致每轮都新建一个会话。
+    let mut base = String::new();
+    if let Some(sys) = msgs.first() { base.push_str(&sys.to_string()); }
+    let task = msgs.iter().filter(|m| m["role"].as_str() == Some("user"))
+        .map(|m| clean_user_text(&msg_text(&m["content"])))
+        .find(|t| !t.is_empty() && !looks_meta_title(t));
+    match task {
+        Some(t) => base.push_str(&t),
+        None => { if let Some(m1) = msgs.get(1) { base.push_str(&m1.to_string()); } }
+    }
+    let mut h = Sha256::new();
+    h.update(base.as_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("ext-{}", &hex[..20])
+}
+
+/// GET /api/team/live：把团队（包括 /v1 外部客户端触发的）活动实时推给工作站 UI。
+async fn api_team_live() -> Response {
+    let mut rx = live_tx().subscribe();
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(256);
+    tokio::spawn(async move {
+        tx_json(&tx, json!({"kind": "hello"})).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if tx.send(Ok(axum::body::Bytes::from_static(b": ping\n\n"))).await.is_err() { break; }
+                }
+                r = rx.recv() => match r {
+                    Ok(v) => tx_json(&tx, v).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+    let body = Body::from_stream(ReceiverStream::new(out_rx));
+    Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache").body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 // ---------------------------------------------------------------- AI 智能体团队
+fn team_ws_path() -> std::path::PathBuf { paths::config("team-ws.json") }
+fn load_team_ws() -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(team_ws_path()).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
+        .unwrap_or_default()
+}
+fn save_team_ws(team: &str, ws: &str) {
+    let mut m = load_team_ws();
+    if m.get(team).and_then(|v| v.as_str()) == Some(ws) { return; }
+    m.insert(team.to_string(), json!(ws));
+    let p = team_ws_path();
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, serde_json::to_string_pretty(&m).unwrap_or_default());
+}
+fn cwd_of(msgs: &[Value]) -> Option<std::path::PathBuf> {
+    for m in msgs {
+        if m["role"].as_str() != Some("user") { continue; }
+        let t = msg_text(&m["content"]);
+        let Some(i) = t.find("Current working directory:") else { continue };
+        let rest = t[i + "Current working directory:".len()..].trim();
+        let rest = rest.trim_start_matches(|c: char| c == '"' || c == '`' || c == ' ');
+        let end = rest.find('"').unwrap_or(rest.len());
+        let p = rest[..end].trim();
+        if p.starts_with('/') { return Some(std::path::PathBuf::from(p)); }
+    }
+    None
+}
+/// 把 DSH 的工作目录变成一个 MoeStrata 工作区：同名目录若不存在就做成指向真实目录的软链。
+fn ensure_ws_for_cwd(cwd: &std::path::Path) -> Option<String> {
+    let home = std::env::var("HOME").ok().map(std::path::PathBuf::from)?;
+    let root = crate::paths::home().join("workspace");
+    if cwd == home || cwd == root || !cwd.is_dir() { return None; }
+    let allowed = cwd.starts_with("/home/") || cwd.starts_with("/data/");
+    if !allowed { return None; }
+    let name = cwd.file_name()?.to_string_lossy().to_string();
+    let name = name.replace('/', "").replace('\\', "").replace("..", "").chars().take(40).collect::<String>();
+    if name.is_empty() { return None; }
+    let link = root.join(&name);
+    if !link.exists() {
+        let _ = std::fs::create_dir_all(&root);
+        #[cfg(unix)] { let _ = std::os::unix::fs::symlink(cwd, &link); }
+        #[cfg(not(unix))] { let _ = std::fs::create_dir_all(&link); }
+    }
+    Some(name)
+}
+fn team_ws_of(id: &str) -> String {
+    load_team_ws().get(id).and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| "默认工作区".into())
+}
+fn workspace_dir(ws: &str) -> std::path::PathBuf {
+    let root = crate::paths::home().join("workspace");
+    if ws.is_empty() || ws == "默认工作区" { root } else { root.join(ws) }
+}
+async fn api_team_ws() -> Json<Value> { Json(json!(load_team_ws())) }
+async fn api_team_ws_set(Json(b): Json<Value>) -> Json<Value> {
+    let team = b["team"].as_str().unwrap_or("").to_string();
+    let ws = b["ws"].as_str().unwrap_or("默认工作区").to_string();
+    if team.is_empty() { return Json(json!({"ok": false, "say": "缺 team"})); }
+    let mut m = load_team_ws(); m.insert(team.clone(), json!(ws));
+    let p = team_ws_path();
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, serde_json::to_string_pretty(&m).unwrap_or_default());
+    Json(json!({"ok": true, "team": team, "ws": ws}))
+}
+
 fn teams_path() -> std::path::PathBuf { paths::config("teams.json") }
 fn load_teams() -> Vec<Value> {
     std::fs::read_to_string(teams_path()).ok()
@@ -3500,19 +3871,28 @@ async fn team_ep(app: &Arc<App>, m: &Value) -> Result<(String, String, String), 
     }
     Err("未知成员来源".into())
 }
-async fn team_call(ep: &(String, String, String), system: &str, user: &str, max: u64) -> Result<(String, u64, f64), String> {
-    let body = json!({"model": ep.1, "stream": false, "max_tokens": max, "temperature": 0.3,
+async fn team_call(ep: &(String, String, String), system: &str, user: &str, max: u64) -> Result<(String, u64, f64, String), String> {
+    let mut body = json!({"model": ep.1, "stream": false, "max_tokens": max, "temperature": 0.3,
+        "chat_template_kwargs":{"enable_thinking": true}, "reasoning_effort":"high",
         "messages":[{"role":"system","content":system},{"role":"user","content":user}]});
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
     let mut r = cli.post(&ep.0).json(&body);
     if !ep.2.is_empty() { r = r.header("Authorization", format!("Bearer {}", ep.2)); }
-    let resp = r.send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() { return Err(format!("{}", resp.status())); }
+    let mut resp = r.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        // 模板不支持 thinking：去掉后重试一次
+        if let Some(o)=body.as_object_mut(){ o.remove("chat_template_kwargs"); o.remove("reasoning_effort"); }
+        let mut r2 = cli.post(&ep.0).json(&body);
+        if !ep.2.is_empty() { r2 = r2.header("Authorization", format!("Bearer {}", ep.2)); }
+        resp = r2.send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() { return Err(format!("{}", resp.status())); }
+    }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let reasoning = v["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("").to_string();
     let tok = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
     let ms = v["timings"]["predicted_ms"].as_f64().unwrap_or(0.0);
-    Ok((text, tok, ms))
+    Ok((text, tok, ms, reasoning))
 }
 async fn api_teams_get() -> Json<Value> { Json(json!({"ok": true, "teams": load_teams()})) }
 async fn api_teams_save(Json(body): Json<Value>) -> Json<Value> {
@@ -3531,84 +3911,845 @@ async fn api_teams_delete(Json(body): Json<Value>) -> Json<Value> {
     let mut list = load_teams(); list.retain(|x| x["id"].as_str() != Some(id));
     save_teams(&list); Json(json!({"ok": true}))
 }
-async fn chat_team(app: Arc<App>, team: Value, req: &ChatReq) -> Response {
+fn msg_text(v: &Value) -> String {
+    if let Some(s) = v.as_str() { return s.to_string(); }
+    if let Some(a) = v.as_array() {
+        return a.iter().filter_map(|p| p["text"].as_str().or_else(|| p["content"].as_str())).collect::<Vec<_>>().join("");
+    }
+    String::new()
+}
+fn team_has_role(m: &Value, r: &str) -> bool {
+    if let Some(a) = m["roles"].as_array() { if a.iter().any(|x| x.as_str() == Some(r)) { return true; } }
+    m["role"].as_str() == Some(r)
+}
+async fn tx_json(tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, v: Value) {
+    let _ = tx.send(Ok(axum::body::Bytes::from(format!("data: {}\n\n", v)))).await;
+}
+async fn team_verifier_stream(ep: &(String, String, String), cid: &str, nname: &str, member: &str, sys: &str, user: &str,
+    forward_content: bool, tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>) -> Result<(String, u64), String> {
+    use futures_util::StreamExt;
+    let body = json!({"model": ep.1, "stream": true,
+        "messages":[{"role":"system","content":sys},{"role":"user","content":user}],
+        "max_tokens": 1600, "temperature": 0.3,
+        "stream_options":{"include_usage":true}, "timings_per_token":true,
+        "chat_template_kwargs":{"enable_thinking": true}, "reasoning_effort":"high"});
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    let mut req = cli.post(&ep.0).json(&body);
+    if !ep.2.is_empty() { req = req.header("Authorization", format!("Bearer {}", ep.2)); }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("{}", resp.status())); }
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut content = String::new();
+    let mut tokens = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let Ok(b) = chunk else { break };
+        buf.push_str(&String::from_utf8_lossy(&b));
+        while let Some(pos) = buf.find('\n') {
+            let line: String = buf.drain(..=pos).collect();
+            let line = line.trim();
+            let Some(d) = line.strip_prefix("data:") else { continue };
+            let d = d.trim(); if d.is_empty() || d == "[DONE]" { continue; }
+            let Ok(j) = serde_json::from_str::<Value>(d) else { continue };
+            if let Some(u) = j["usage"]["completion_tokens"].as_u64() { tokens = u; }
+            if let Some(r) = j["choices"][0]["delta"]["reasoning_content"].as_str() {
+                if !r.is_empty() {
+                    let ev = json!({"id": cid, "member": member, "object": "chat.completion.chunk", "created": unix_secs(), "model": nname,
+                        "choices": [{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": null}]});
+                    let _ = tx.send(Ok(axum::body::Bytes::from(format!("data: {}\n\n", ev)))).await;
+                }
+            }
+            if let Some(c) = j["choices"][0]["delta"]["content"].as_str() {
+                if !c.is_empty() {
+                    content.push_str(c);
+                    if !forward_content { continue; }
+                    let ev = json!({"id": cid, "member": member, "object": "chat.completion.chunk", "created": unix_secs(), "model": nname,
+                        "choices": [{"index": 0, "delta": {"content": c}, "finish_reason": null}]});
+                    let _ = tx.send(Ok(axum::body::Bytes::from(format!("data: {}\n\n", ev)))).await;
+                }
+            }
+        }
+    }
+    if tokens == 0 { tokens = (content.chars().count() as f64 / 1.7).max(1.0) as u64; }
+    Ok((content, tokens))
+}
+
+async fn record_speed(app: &Arc<App>, id: &str, dec: f64, pre: f64, ttft: Option<f64>) {
+    if id.is_empty() { return; }
+    let mut m = app.speed.lock().await;
+    let old = m.get(id).cloned().unwrap_or(json!({}));
+    m.insert(id.to_string(), json!({
+        "dec": old["dec"].as_f64().unwrap_or(0.0),
+        "pre": old["pre"].as_f64().unwrap_or(0.0),
+        "ts": unix_secs(),
+        "decode_tps": (dec * 10.0).round() / 10.0,
+        "prefill_tps": (pre * 10.0).round() / 10.0,
+        "ttft": ttft.map(|v| (v * 100.0).round() / 100.0),
+        "ttft_ok": ttft.is_some(),
+        "live": true
+    }));
+}
+
+/// 有些模型的工具调用是文本格式（Qwen/Hermes 的 <tool_call> 块），这里兜底解析。
+fn parse_xml_tool_calls(text: &str) -> Vec<Value> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(start) = rest.find("<tool_call>") {
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else { break };
+        let block = &after[..end];
+        let fname = block.split("<function=").nth(1).and_then(|s| s.split('>').next()).unwrap_or("").trim();
+        let mut args = serde_json::Map::new();
+        let mut b = block;
+        while let Some(ps) = b.find("<parameter=") {
+            let ap = &b[ps + "<parameter=".len()..];
+            let Some(ne) = ap.find('>') else { break };
+            let key = ap[..ne].trim();
+            let vp = &ap[ne + 1..];
+            let Some(ve) = vp.find("</parameter>") else { break };
+            args.insert(key.to_string(), json!(vp[..ve].trim()));
+            b = &vp[ve + "</parameter>".len()..];
+        }
+        out.push(json!({"id": format!("call_xml_{}", out.len()), "type": "function",
+            "function": {"name": fname, "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into())}}));
+        rest = &after[end + "</tool_call>".len()..];
+    }
+    out
+}
+fn strip_xml_tool_calls(text: &str) -> String {
+    let mut out = text.to_string();
+    loop {
+        let Some(a) = out.find("<tool_call>") else { break };
+        let Some(b) = out[a..].find("</tool_call>") else { break };
+        let end = a + b + "</tool_call>".len();
+        out.replace_range(a..end, "");
+    }
+    out
+}
+
+/// 团队成员带工作区工具的回合：自动执行 fs_write/fs_read 等，最多 4 轮，真正把文件写进工作区。
+async fn team_member_agent(app: &Arc<App>, ep: &(String, String, String), inst_id: &str, ws: &std::path::Path, system: &str, user: &str,
+    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, cid: &str, member: &str, nname: &str) -> Result<(String, u64), String> {
+    let tools = agent_tools("workspace", false);
+    let mut msgs = vec![
+        json!({"role": "system", "content": system}),
+        json!({"role": "user", "content": user}),
+    ];
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(900)).build().map_err(|e| e.to_string())?;
+    let mut total: u64 = 0;
+    for _ in 0..6 {
+        let body = json!({"model": ep.1, "messages": msgs, "tools": tools, "tool_choice": "auto",
+            "max_tokens": 4096, "stream": false});
+        let mut r = cli.post(&ep.0).json(&body);
+        if !ep.2.is_empty() { r = r.header("Authorization", format!("Bearer {}", ep.2)); }
+        let resp = r.send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() { return Err(format!("{}", resp.status())); }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let tm = &v["timings"];
+        let dec = tm["predicted_per_second"].as_f64().unwrap_or(0.0);
+        let pre = tm["prompt_per_second"].as_f64().unwrap_or(0.0);
+        let ttft = if dec > 0.0 {
+            Some((tm["prompt_ms"].as_f64().unwrap_or(0.0) + tm["predicted_per_token_ms"].as_f64().unwrap_or(0.0)) / 1000.0)
+        } else { None };
+        record_speed(app, inst_id, dec, pre, ttft).await;
+        total += v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        let mut msg = v["choices"][0]["message"].clone();
+        let mut calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if calls.is_empty() {
+            let raw = msg["content"].as_str().unwrap_or("").to_string();
+            let xml = parse_xml_tool_calls(&raw);
+            if !xml.is_empty() {
+                calls = xml;
+                let cleaned = strip_xml_tool_calls(&raw);
+                msg["content"] = json!(cleaned);
+                msg["tool_calls"] = json!(calls);
+            } else {
+                return Ok((save_code_blocks(&raw, ws), total));
+            }
+        }
+        msgs.push(msg.clone());
+        for c in calls.iter() {
+            let name = c["function"]["name"].as_str().unwrap_or("");
+            let args = serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap_or("{}"))
+                .unwrap_or_else(|_| json!({}));
+            let call_id = c["id"].as_str().unwrap_or("").to_string();
+            let path_arg = args["path"].as_str().or_else(|| args["query"].as_str()).unwrap_or("");
+            let arg_pv: String = path_arg.chars().take(160).collect();
+            tx_json(tx, json!({"id": cid, "object": "chat.completion.chunk", "created": unix_secs(),
+                "model": nname, "member": member,
+                "moestrata_team": {"phase": "tool_start", "member": member, "tool": name, "args": arg_pv, "call_id": call_id}})).await;
+            let out = agent_exec_in(app, "workspace", name, &args, ws).await;
+            let ok = out.get("error").is_none();
+            let summary = if let Some(e) = out["error"].as_str() {
+                format!("失败：{e}")
+            } else if name == "fs_write" {
+                format!("写入 {} 字节", out["bytes"].as_u64().unwrap_or(0))
+            } else if name == "fs_read" {
+                format!("读取 {} 字节", out["bytes"].as_u64().unwrap_or(0))
+            } else if name == "fs_list" {
+                format!("列出 {} 项", out["count"].as_u64().unwrap_or(0))
+            } else { "完成".to_string() };
+            tx_json(tx, json!({"id": cid, "object": "chat.completion.chunk", "created": unix_secs(),
+                "model": nname, "member": member,
+                "moestrata_team": {"phase": "tool", "member": member, "tool": name, "args": arg_pv, "summary": summary, "ok": ok, "call_id": call_id}})).await;
+            msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": out.to_string()}));
+        }
+    }
+    Ok((String::new(), total))
+}
+
+/// 把回复里的大代码块自动落盘到工作区，返回替换成文件名的文本。
+fn save_code_blocks(text: &str, ws: &std::path::Path) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        if let Some(lang) = t.strip_prefix("```") {
+            let lang = lang.trim().to_lowercase();
+            if !lang.is_empty() {
+                if let Some(j) = (i + 1..lines.len()).find(|&j| lines[j].trim() == "```") {
+                    let body = lines[i + 1..j].join("\n");
+                    if body.chars().count() > 200 {
+                        let ext = match lang.as_str() {
+                            "html" => "html", "svg" => "svg", "python" | "py" => "py",
+                            "javascript" | "js" => "js", "typescript" | "ts" => "ts",
+                            "css" => "css", "json" => "json", "markdown" | "md" => "md",
+                            _ => "txt",
+                        };
+                        let _ = std::fs::create_dir_all(ws);
+                        let name = format!("团队产出-{}-{}.{}", unix_secs(), n, ext);
+                        if std::fs::write(ws.join(&name), &body).is_ok() {
+                            out.push_str(&format!("\n已生成文件：`{}`（工作区）\n", name));
+                            n += 1;
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+/// 从文本里抠出 HTML（围栏或裸 <!DOCTYPE>/<html>），用于兜底落盘。
+fn grab_html(text: &str) -> Option<String> {
+    if let Some(i) = text.find("```html") {
+        let after = &text[i + 7..];
+        if let Some(j) = after.find("```") {
+            let body = after[..j].trim();
+            if body.chars().count() > 200 { return Some(body.to_string()); }
+        }
+    }
+    for tag in ["<!DOCTYPE", "<!doctype", "<html"] {
+        if let Some(i) = text.find(tag) {
+            let after = &text[i..];
+            if let Some(j) = after.rfind("</html>") {
+                return Some(after[..j + 7].to_string());
+            }
+        }
+    }
+    None
+}
+fn find_html_names(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    for raw in text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')) {
+        let t = raw.trim();
+        if t.ends_with(".html") && !t.contains("://") {
+            let name = t.rsplit('/').next().unwrap_or(t);
+            if !name.is_empty() && !out.contains(&name.to_string()) { out.push(name.to_string()); }
+        }
+    }
+    out
+}
+fn save_fallback_html(ws: &std::path::Path, texts: &[String]) -> Option<String> {
+    for t in texts {
+        if let Some(h) = grab_html(t) {
+            let _ = std::fs::create_dir_all(ws);
+            let name = format!("团队产出-{}.html", unix_secs());
+            if std::fs::write(ws.join(&name), h).is_ok() { return Some(name); }
+        }
+    }
+    None
+}
+
+fn team_history(msgs: &[Value], max_chars: usize) -> String {
+    let mut out = String::new();
+    for m in msgs.iter().rev().take(12).rev() {
+        let role = m["role"].as_str().unwrap_or("");
+        if role != "user" && role != "assistant" { continue; }
+        let txt = msg_text(&m["content"]);
+        if txt.trim().is_empty() { continue; }
+        let t: String = txt.chars().take(700).collect();
+        out.push_str(if role == "user" { "用户：" } else { "助手：" });
+        out.push_str(&t);
+        out.push('\n');
+    }
+    let n = out.chars().count();
+    if n > max_chars { out.chars().skip(n - max_chars).collect() } else { out }
+}
+
+fn strip_team_heading(text: &str, user_line: &str) -> String {
+    let s = text.lines()
+        .filter(|l| { let t = l.trim_start_matches('#').trim(); !(l.trim_start().starts_with('#') && t == "直接回答") })
+        .collect::<Vec<_>>().join("\n").trim().to_string();
+    let mut ls = s.lines();
+    if let Some(first) = ls.next() {
+        let h = first.trim_start_matches('#').trim();
+        if first.trim_start().starts_with('#') && ((!user_line.is_empty() && h.contains(user_line)) || h.contains("直接回答")) {
+            return ls.collect::<Vec<_>>().join("\n").trim().to_string();
+        }
+    }
+    s
+}
+
+async fn team_run(app: Arc<App>, team: Value, user: String, msgs: Vec<Value>, req_stream: bool, show_team: bool,
+                  tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>) -> Result<String, String> {
+    use futures_util::stream::FuturesUnordered;
+    use futures_util::StreamExt;
     let t0 = std::time::Instant::now();
-    let user = req.messages.iter().rev().find(|m| m["role"] == "user")
-        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
-    if user.is_empty() { return (StatusCode::BAD_REQUEST, "团队请求缺 user").into_response(); }
+    let tid0 = team["id"].as_str().unwrap_or("").to_string();
+    let ws_base = workspace_dir(&team_ws_of(&tid0));
     let members = team["members"].as_array().cloned().unwrap_or_default();
-    if members.is_empty() { return (StatusCode::BAD_REQUEST, "团队没有成员").into_response(); }
-    let mut events = String::new();
-    let mut total_tokens: u64 = 0;
-    let role = |r: &str| members.iter().find(|m| m["role"].as_str() == Some(r));
-    let planner = role("planner").or_else(|| members.first()).cloned().unwrap();
+    let (nid, nname) = (team["id"].as_str().unwrap_or(""), team["name"].as_str().unwrap_or("团队"));
+    let cid = format!("chatcmpl-team-{}", unix_secs());
+    let env = |delta: Value, finish: Value| json!({
+        "id": cid, "object": "chat.completion.chunk", "created": unix_secs(), "model": nname,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+    });
+    let reason = |s: String| env(json!({"reasoning_content": s}), json!(null));
+    let role = |r: &str| members.iter().find(|m| team_has_role(m, r));
+    let planner = members.iter().find(|m| m["leader"].as_bool().unwrap_or(false)).cloned()
+        .or_else(|| role("planner").cloned())
+        .or_else(|| members.first().cloned())
+        .ok_or("团队没有成员")?;
     let verifier = role("verifier").cloned().unwrap_or_else(|| planner.clone());
     let wroles = ["worker","nsfw","research","coding","summarizer"];
-    let workers: Vec<Value> = members.iter()
-        .filter(|m| wroles.contains(&m["role"].as_str().unwrap_or(""))).cloned().collect();
-    let (nid, nname) = (team["id"].as_str().unwrap_or(""), team["name"].as_str().unwrap_or("团队"));
-    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"plan","name":nname,"members":members.len()}})));
-
-    let pep = match team_ep(&app, &planner).await { Ok(v) => v, Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response() };
-    let plan_sys = "你是 AI 智能体团队的规划者。把用户任务拆成 2-4 个可并行子任务，只输出 JSON：{\"tasks\":[{\"title\":\"\",\"prompt\":\"\"}]}。不要输出别的。";
-    let plan_raw = match team_call(&pep, plan_sys, &user, 800).await {
-        Ok((t, tok, _)) => { total_tokens += tok; t }
-        Err(_) => String::new(),
-    };
-    let mut tasks: Vec<Value> = serde_json::from_str::<Value>(&plan_raw).ok()
-        .and_then(|v| v["tasks"].as_array().cloned()).unwrap_or_default();
-    tasks.truncate(4);
-    if tasks.is_empty() { tasks.push(json!({"title":"直接回答","prompt":user})); }
-    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"tasks","tasks":tasks}})));
-
+    let workers: Vec<Value> = members.iter().filter(|m| wroles.iter().any(|r| team_has_role(m, r))).cloned().collect();
+    let pep = team_ep(&app, &planner).await?;
+    let smalltalk = user.chars().count() <= 15 || ["你好","您好","hi","hello","在吗"].iter().any(|x| user.trim().eq_ignore_ascii_case(x));
+    let mut total_tokens: u64 = 0;
+    let mut tasks: Vec<Value> = vec![];
+    if !smalltalk {
+        let pn = planner["name"].as_str().unwrap_or("规划者");
+        let pn = planner["name"].as_str().unwrap_or("规划者");
+        let total_w: u64 = members.iter().map(|m| m["weight"].as_u64().unwrap_or(50).max(1)).sum::<u64>().max(1);
+        let roster = members.iter().map(|m| {
+            let nm = m["name"].as_str().unwrap_or("成员");
+            let rs = m["roles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+            let mode = match m["mode"].as_str().unwrap_or("both") { "think" => "偏思考", "execute" => "偏执行", _ => "思考+执行" };
+            let wt = m["weight"].as_u64().unwrap_or(50);
+            let pct = (wt * 100 / total_w).max(1);
+            let mut tags = m["tags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+            if tags.is_empty() {
+                let mine = m["roles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+                for r in mine {
+                    if members.iter().any(|o| !std::ptr::eq(o, m) && o["roles"].as_array().map(|a| a.iter().any(|x| x.as_str() == Some(r.as_str()))).unwrap_or(false)) {
+                        tags.push(r);
+                    }
+                }
+                tags.dedup();
+            }
+            let tags = tags.join("、");
+            let lead = if m["leader"].as_bool().unwrap_or(false) { "【领导】" } else { "" };
+            format!("- {nm}{lead}：{rs}；{mode}；分工占比 {pct}%；标签 {tags}")
+        }).collect::<Vec<_>>().join("
+");
+        let ctx = team_history(&msgs, 2200);
+        let plan_sys = format!("你叫 {}，是 AI 智能体团队的规划者（领导）。团队成员如下：\n{}\n\n最近的会话上下文：\n{}\n\n把用户任务拆成 2-4 个可并行子任务，尽量让每个成员至少承担一个，并按分工占比分配，可指定成员；只输出 JSON：{{\"tasks\":[{{\"title\":\"\",\"prompt\":\"\",\"member\":\"可选，成员名字\"}}]}}。不要输出别的。", pn, roster, ctx);
+        tx_json(&tx, json!({"id": cid, "object": "chat.completion.chunk", "created": unix_secs(), "model": nname, "member": pn,
+            "moestrata_team": {"phase": "member_start", "member": pn, "title": "规划拆解"}})).await;
+        let plan_raw = match team_verifier_stream(&pep, &cid, nname, pn, &plan_sys, &user, false, &tx).await {
+            Ok((t, tok)) => { total_tokens += tok; Some(t) }
+            Err(_) => team_call(&pep, &plan_sys, &user, 800).await.ok().map(|(t, tok, _, r)| {
+                total_tokens += tok;
+                if !r.trim().is_empty() { format!("{}\n{}", t, r) } else { t }
+            }),
+        };
+        if let Some(t) = plan_raw {
+            tasks = serde_json::from_str::<Value>(&t).ok().and_then(|v| v["tasks"].as_array().cloned()).unwrap_or_default();
+            tasks.truncate(4);
+        }
+    }
+    if tasks.is_empty() {
+        let ft: String = user.lines().next().unwrap_or("").trim().chars().take(18).collect();
+        let ft = if ft.is_empty() { "完成用户任务".to_string() } else { ft };
+        tasks.push(json!({"title": ft, "prompt": user}));
+    }
     let mut workers = workers;
-    if workers.is_empty() { workers = members.iter()
-        .filter(|m| !["verifier","vision","router"].contains(&m["role"].as_str().unwrap_or(""))).cloned().collect(); }
-    if workers.is_empty() { workers.push(planner.clone()); }
-    let mut futs = vec![];
+    if workers.is_empty() { workers = vec![planner.clone()]; }
+    if show_team {
+        let graph: Vec<Value> = tasks.iter().enumerate().map(|(i,t)| {
+            let w = workers.get(i % workers.len()).cloned().unwrap_or(planner.clone());
+            json!({"title": t["title"], "worker": w["name"], "source": w["source"]})
+        }).collect();
+        tx_json(&tx, json!({"moestrata_team":{"phase":"graph","tasks":graph}})).await;
+    }
+    let ctx_all = team_history(&msgs, 1800);
+    let mut futs = FuturesUnordered::new();
+    fn weighted_worker(workers: &[Value], idx: usize) -> Value {
+        let mut pool: Vec<Value> = vec![];
+        for w in workers {
+            let wt = w["weight"].as_u64().unwrap_or(50).max(5);
+            for _ in 0..((wt / 10).max(1)) { pool.push(w.clone()); }
+        }
+        if pool.is_empty() { return workers[0].clone(); }
+        pool[idx % pool.len()].clone()
+    }
     for (i, task) in tasks.iter().enumerate() {
-        let m = workers[i % workers.len()].clone();
+        let by_name = task["member"].as_str()
+            .and_then(|n| workers.iter().find(|w| w["name"].as_str() == Some(n)).cloned());
+        let m = by_name.unwrap_or_else(|| weighted_worker(&workers, i));
         let app2 = app.clone();
         let prompt = task["prompt"].as_str().unwrap_or(&user).to_string();
         let title = task["title"].as_str().unwrap_or("子任务").to_string();
+        let tx2 = tx.clone(); let cid2 = cid.clone(); let name2 = nname.to_string();
+        let ctx2 = ctx_all.clone(); let user2 = user.clone(); let wsb = ws_base.clone();
         futs.push(async move {
             let ep = team_ep(&app2, &m).await?;
-            let (text, tok, _) = team_call(&ep, "你是团队成员，只完成分配给你的子任务；给出可合并进最终答案的事实与结论，不要寒暄。", &prompt, 1200).await?;
+            let wn = m["name"].as_str().unwrap_or("成员");
+            let wsys = format!("你叫 {}，是团队成员，只完成分配给你的子任务；共享工作区：{}。\n用户当前任务：{}\n最近会话上下文：\n{}\n需要交付文件时必须实际调用 fs_write 在工作区创建（相对路径会落到工作区）；只回复文字而不调用 fs_write 会被判失败，不要贴代码；完成后用一两句话汇报。", wn, wsb.display(), user2, ctx2);
+            tx_json(&tx2, json!({"id": cid2, "object": "chat.completion.chunk", "created": unix_secs(),
+                "model": name2, "member": wn,
+                "moestrata_team": {"phase": "member_start", "member": wn, "title": title}})).await;
+            let iid = m["source"].as_str().and_then(|x| x.strip_prefix("local:")).unwrap_or("").to_string();
+            let (text, tok) = match team_member_agent(&app2, &ep, &iid, &wsb, &wsys, &prompt, &tx2, &cid2, wn, &name2).await {
+                Ok(v) => v,
+                Err(_) => {
+                    let (t, k) = team_verifier_stream(&ep, &cid2, &name2, wn, &wsys, &prompt, true, &tx2).await?;
+                    (save_code_blocks(&t, &wsb), k)
+                },
+            };
             Ok::<_, String>((title, text, tok))
         });
     }
-    let results = futures_util::future::join_all(futs).await;
-    let mut merged = String::new();
-    let mut texts = vec![];
-    for r in results {
+    let mut texts: Vec<String> = vec![];
+    while let Some(r) = futs.next().await {
         match r {
-            Ok((title, text, tok)) => { total_tokens += tok; events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"worker","title":title,"text":text.chars().take(4000).collect::<String>()}}))); texts.push(format!("## {title}\n{text}")); }
-            Err(e) => { events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"worker_error","error":e}}))); }
+            Ok((title, text, tok)) => {
+                total_tokens += tok;
+                if show_team { tx_json(&tx, json!({"moestrata_team":{"phase":"node_done","title":title,"chars":text.chars().count()}})).await; }
+                texts.push(format!("## {title}\n{text}"));
+            }
+            Err(_) => {}
         }
     }
-    merged = texts.join("\n\n");
-    if merged.is_empty() { return (StatusCode::BAD_GATEWAY, Json(json!({"error":"所有成员都失败了"}))).into_response(); }
-
-    let vep = match team_ep(&app, &verifier).await { Ok(v) => v, Err(_) => pep.clone() };
-    let vsys = "你是团队的校验者/主编。合并下面多个成员的结果，去重、消矛盾、补关键推理，直接输出给用户的最终中文答案；不要提成员名字和内部流程。";
-    let vuser = format!("用户任务：\n{user}\n\n成员结果：\n{merged}");
-    let (final_text, vtok, vms) = team_call(&vep, vsys, &vuser, 1600).await.unwrap_or((merged.clone(), 0, 0.0));
+    if texts.is_empty() { return Err("所有成员都失败了（实例是否在线？）".into()); }
+    let fallback_file = save_fallback_html(&ws_base, &texts);
+    let mut merged = texts.join("\n\n");
+    if let Some(f) = &fallback_file { merged.push_str(&format!("\n\n[系统] 已实际生成文件：`{}`（工作区）", f)); }
+    let vep = team_ep(&app, &verifier).await.unwrap_or(pep.clone());
+    let vn = verifier["name"].as_str().unwrap_or("校验者");
+    let vsys = format!("你叫 {}，是团队的校验者/主编。合并成员结果，去重、消矛盾，直接输出中文最终答案；不要提内部流程。代码不要贴在回答里：需要交付文件时给出工作区里的文件名即可。", vn);
+    let vctx = team_history(&msgs, 1600);
+    let vuser = format!("用户任务：\n{user}\n\n最近会话上下文：\n{vctx}\n\n成员结果：\n{merged}");
+    tx_json(&tx, json!({"id": cid, "object": "chat.completion.chunk", "created": unix_secs(), "model": nname, "member": vn,
+        "moestrata_team": {"phase": "member_start", "member": vn, "title": "校验合并"}})).await;
+    let (mut final_text, vtok, _, _) = team_call(&vep, &vsys, &vuser, 2048).await
+        .unwrap_or((merged.clone(), 0, 0.0, String::new()));
     total_tokens += vtok;
-    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"merge"}})));
-    for chunk in final_text.chars().collect::<Vec<_>>().chunks(120) {
-        let s: String = chunk.iter().collect();
-        events.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":s}}]})));
+    // 去掉“## 直接回答”这类占位标题；内容为空时让校验者重新完整回答
+    let fu = user.lines().next().unwrap_or("").trim().to_string();
+    final_text = strip_team_heading(&final_text, &fu);
+    if final_text.chars().count() < 8 {
+        let repair = "请直接完成用户任务，输出完整、可用的中文结果；不要只写“直接回答”或标题占位。";
+        if let Ok((t, tk, _, _)) = team_call(&vep, repair, &user, 2048).await {
+            total_tokens += tk;
+            let t2 = strip_team_heading(&t, &fu);
+            if t2.chars().count() >= 8 { final_text = t2; }
+        }
+    }
+    if final_text.trim().is_empty() {
+        let m2 = strip_team_heading(&merged, &fu);
+        final_text = if m2.chars().count() >= 4 { m2 } else {
+            "团队这次没有返回有效内容，请重新发送一次；如果持续出现，检查模型是否在线或报错。".to_string()
+        };
+    }
+    final_text = save_code_blocks(&final_text, &ws_base);
+    if let Some(f) = &fallback_file {
+        let claimed = find_html_names(&final_text);
+        let mut fixed = false;
+        for c in claimed.iter() {
+            let p = ws_base.join(c);
+            if !p.exists() && !c.contains("..") {
+                if std::fs::copy(ws_base.join(f), &p).is_ok() { fixed = true; break; }
+            } else if p.exists() { fixed = true; break; }
+        }
+        if !fixed { final_text.push_str(&format!("\n\n已生成文件：`{}`（工作区）", f)); }
+    }
+    // 最后兜底：用户要 HTML 但工作区确实没有文件时，让校验者直接产出完整 HTML 并落盘
+    let mut actual = fallback_file.clone().filter(|f| ws_base.join(f).exists());
+    if actual.is_none() {
+        for c in find_html_names(&final_text) { if ws_base.join(&c).exists() { actual = Some(c); break; } }
+    }
+    if actual.is_none() {
+        if let Ok(rd) = std::fs::read_dir(&ws_base) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("html")).unwrap_or(false) {
+                    let recent = e.metadata().ok().and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() < 600).unwrap_or(false);
+                    if recent { actual = p.file_name().map(|x| x.to_string_lossy().to_string()); break; }
+                }
+            }
+        }
+    }
+    if actual.is_none() && user.to_lowercase().contains("html") {
+        let repair_sys = "你是前端工程师。只输出一个完整、可直接运行的 HTML 文档，从 <!DOCTYPE html> 开始到 </html> 结束；不要解释，不要 Markdown 代码围栏。";
+        if let Ok((code, tk, _, _)) = team_call(&vep, repair_sys, &user, 4096).await {
+            total_tokens += tk;
+            if let Some(h) = grab_html(&code) {
+                let name = find_html_names(&final_text).first().cloned()
+                    .unwrap_or_else(|| format!("团队产出-{}.html", unix_secs()));
+                if !name.contains("..") && std::fs::write(ws_base.join(&name), h).is_ok() {
+                    actual = Some(name.clone());
+                    if !final_text.contains(&name) { final_text.push_str(&format!("\n\n已生成文件：`{}`（工作区）", name)); }
+                }
+            }
+        }
     }
     let wall = t0.elapsed().as_secs_f64().max(0.05);
-    let tokens = total_tokens;
-    events.push_str(&format!("data: {}\n\n", json!({"moestrata_team":{"phase":"done","wall_s":wall,"members":members.len()}})));
-    events.push_str(&format!("data: {}\n\n", json!({"moestrata_stats":{"team":true,"name":nname,"ttft":0.0,
-        "prompt_tokens":0,"completion_tokens":tokens,"predicted_n":tokens,"predicted_ms":wall*1000.0,
-        "predicted_per_second": if wall>0.0 { tokens as f64/wall } else {0.0},"cache_n":0}})));
-    events.push_str("data: [DONE]\n\n");
-    Response::builder().status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .body(Body::from(events)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    for chunk in final_text.chars().collect::<Vec<_>>().chunks(120) {
+        let s: String = chunk.iter().collect();
+        tx_json(&tx, env(json!({"content": s}), json!(null))).await;
+    }
+    tx_json(&tx, json!({"moestrata_stats":{"team":true,"name":nname,"ttft":0.0,
+        "prompt_tokens":0,"completion_tokens":total_tokens,"predicted_n":total_tokens,
+        "predicted_ms":wall*1000.0,"predicted_per_second": if wall>0.0 { total_tokens as f64/wall } else {0.0},"cache_n":0}})).await;
+    tx_json(&tx, env(json!({}), json!("stop"))).await;
+    tx_json(&tx, json!({"id": cid, "object": "chat.completion.chunk", "model": nname, "choices": [],
+        "usage": {"prompt_tokens":0,"completion_tokens":total_tokens,"total_tokens":total_tokens}})).await;
+    let _ = req_stream;
+    Ok(final_text)
+}
+/// 团队里承担工具调用的成员优先级：编码/执行类在前，规划/校验在后。
+fn team_tool_members(team: &Value) -> Vec<Value> {
+    let members = team["members"].as_array().cloned().unwrap_or_default();
+    let prefer = ["coding", "worker", "research", "summarizer", "planner", "verifier", "vision", "nsfw", "router"];
+    let mut out: Vec<Value> = Vec::new();
+    let dup = |out: &Vec<Value>, m: &Value| out.iter().any(|x| x["source"] == m["source"] && x["name"] == m["name"]);
+    for r in prefer {
+        for m in &members {
+            if !team_has_role(m, r) || dup(&out, m) { continue; }
+            out.push(m.clone());
+        }
+    }
+    for m in &members {
+        if !dup(&out, m) { out.push(m.clone()); }
+    }
+    out
+}
+
+/// 带 tools 的团队请求：成员按顺序在同一个“群聊”里发言，后发言者能看到本轮
+/// 前面成员说过的话；工具结果由客户端在下一轮完整带回，所以所有成员共享同一段
+/// 上下文（包括别人读到的文件内容）。谁先给出 tool_calls，谁说完后本轮即结束，
+/// 调用交回客户端执行；等待期间持续发 keepalive，避免客户端判定流停住而重试。
+async fn team_tool_round(app: Arc<App>, team: Value, body: Value) -> Response {
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let tname = team["name"].as_str().unwrap_or("团队").to_string();
+    let msgs_in = body["messages"].as_array().cloned().unwrap_or_default();
+    let all = team_tool_members(&team);
+    if all.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "团队没有成员"}))).into_response();
+    }
+    let mut execs: Vec<Value> = all.iter()
+        .filter(|m| m["mode"].as_str() != Some("think"))
+        .filter(|m| ["coding", "worker", "research", "summarizer"].iter().any(|r| team_has_role(m, r)))
+        .cloned().collect();
+    if execs.is_empty() {
+        execs = all.iter().filter(|m| m["mode"].as_str() != Some("think")).cloned().collect();
+    }
+    if execs.is_empty() { execs = all.clone(); }
+    execs.sort_by_key(|m| -(m["weight"].as_i64().unwrap_or(50)));
+    execs.truncate(3);
+    // 轮换首发成员，避免每次都是同一个人抢到工具调用
+    let round_no = msgs_in.iter()
+        .filter(|m| m["role"].as_str() == Some("assistant") && m.get("tool_calls").map(|t| t.is_array()).unwrap_or(false))
+        .count();
+    let n = execs.len();
+    let start_i = if n > 0 { round_no % n } else { 0 };
+    let ordered: Vec<Value> = (0..n).map(|i| execs[(start_i + i) % n].clone()).collect();
+    let tid = team["id"].as_str().unwrap_or("").to_string();
+    let skey = conv_key(&body);
+    let mut title = String::new();
+    for m in msgs_in.iter() {
+        if m["role"].as_str() != Some("user") { continue; }
+        let c = clean_user_text(&msg_text(&m["content"]));
+        if c.chars().count() >= 2 && !looks_meta_title(&c) { title = c; break; }
+    }
+    if title.is_empty() {
+        title = msgs_in.iter().rev().filter(|m| m["role"] == "user")
+            .map(|m| clean_user_text(&msg_text(&m["content"]))).find(|t| !t.is_empty() && !looks_meta_title(t))
+            .unwrap_or_else(|| "外部团队会话".to_string());
+    }
+    let mut ws = team_ws_of(&tid);
+    if let Some(cwd) = cwd_of(&msgs_in) {
+        if let Some(n) = ensure_ws_for_cwd(&cwd) {
+            if n != ws { save_team_ws(&tid, &n); ws = n; }
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(512);
+    let app2 = app.clone();
+    let tn = tname.clone();
+    tokio::spawn(async move {
+        team_round_run(app2, tn, tid, skey, title, ws, body, ordered, msgs_in, tx).await;
+    });
+    if stream {
+        let resp_body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        return Response::builder().status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache").body(resp_body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    // 非流式：把同一套群聊事件收拢成一个 JSON 响应
+    let mut content = String::new();
+    let mut calls: Vec<Value> = vec![];
+    let mut finish = "stop".to_string();
+    while let Some(Ok(b)) = rx.recv().await {
+        let line = String::from_utf8_lossy(&b).to_string();
+        for part in line.split("\n\n") {
+            let p = part.trim();
+            let Some(d) = p.strip_prefix("data:") else { continue };
+            let d = d.trim();
+            if d.is_empty() || d == "[DONE]" { continue; }
+            let Ok(j) = serde_json::from_str::<Value>(d) else { continue };
+            if let Some(f) = j["choices"][0]["finish_reason"].as_str() { finish = f.to_string(); }
+            if let Some(c) = j["choices"][0]["delta"]["content"].as_str() { content.push_str(c); }
+            if let Some(tcs) = j["choices"][0]["delta"]["tool_calls"].as_array() {
+                for t in tcs { calls.push(t.clone()); }
+            }
+        }
+    }
+    let msg = if calls.is_empty() {
+        json!({"role": "assistant", "content": content})
+    } else {
+        json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }, "tool_calls": calls})
+    };
+    Json(json!({"id": format!("chatcmpl-team-{}", unix_secs()), "object": "chat.completion", "model": tname,
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})).into_response()
+}
+
+async fn team_round_run(app: Arc<App>, tname: String, tid: String, skey: String, title: String, ws: String,
+                        body: Value, execs: Vec<Value>, msgs_in: Vec<Value>,
+                        tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>) {
+    use futures_util::stream::StreamExt;
+    let cid = format!("chatcmpl-team-{}", unix_secs());
+    let env = |delta: Value, finish: Value| json!({
+        "id": cid, "object": "chat.completion.chunk", "created": unix_secs(), "model": tname,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+    });
+    tx_json(&tx, env(json!({"role": "assistant", "content": ""}), json!(null))).await;
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
+    let mut room: Vec<(String, String)> = vec![];
+    let mut sess_msgs: Vec<Value> = vec![];
+    let mut lazy_ensured = false;
+    let mut emitted = false;
+    for m in execs.iter() {
+        let name = m["name"].as_str().unwrap_or("成员").to_string();
+        let m2 = m.clone();
+        let Ok(ep) = team_ep(&app, &m2).await else {
+            live_emit(json!({"kind": "member_offline", "team_id": tid, "member": name}));
+            continue;
+        };
+        if !lazy_ensured {
+            lazy_ensured = true;
+            sessions::ensure(&skey, &title, &format!("team:{tid}"), &ws);
+            live_emit(json!({"kind": "session", "team": tname, "team_id": tid, "session": skey, "title": title, "ws": ws, "source": "v1"}));
+        }
+        live_emit(json!({"kind": "member_start", "team_id": tid, "session": skey, "member": name}));
+        live_emit(json!({"kind": "graph", "team_id": tid, "session": skey,
+            "tasks": [{"title": "协作中", "worker": name, "done": false}]}));
+        let ws_path = workspace_dir(&ws);
+        let ws_files: Vec<String> = std::fs::read_dir(&ws_path).ok().map(|rd| rd.flatten().take(40)
+            .map(|e| { let d = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if d { format!("{}/", e.file_name().to_string_lossy()) } else { e.file_name().to_string_lossy().to_string() } })
+            .collect()).unwrap_or_default();
+        let mut sys = format!("你是 AI 智能体团队成员「{name}」。你们在同一个群聊里协作：会话历史里的 tool 消息是同事调用工具得到的结果，可以直接引用和继续处理。共享工作区：{}；现有文件：{}。读写文件优先用这里的绝对路径，历史会话记录保存在 MoeStrata 会话库（同一工作区）。",
+            ws_path.display(), if ws_files.is_empty() { "（空）".to_string() } else { ws_files.join("、") });
+        if !room.is_empty() {
+            sys.push_str("\n本轮同事已经说过的话：\n");
+            for (n2, c2) in room.iter().rev().take(6).rev() {
+                let c2: String = c2.chars().take(1200).collect();
+                sys.push_str(&format!("【{n2}】{c2}\n"));
+            }
+            sys.push_str("请接着同事的话说：可补充、纠错或继续调用工具，不要重复已经说过的内容。");
+        } else {
+            sys.push_str("直接用中文给出结论；需要时主动调用工具，不要只描述步骤。");
+        }
+        let mut msgs2: Vec<Value> = vec![json!({"role": "system", "content": sys})];
+        msgs2.extend(msgs_in.clone());
+        let mut b = body.clone();
+        if let Some(o) = b.as_object_mut() {
+            o.remove("stream_options");
+            o.insert("stream".into(), json!(true));
+            o.insert("messages".into(), json!(msgs2));
+            o.insert("model".into(), json!(ep.1));
+        }
+        let mut rq = cli.post(&ep.0).json(&b);
+        if !ep.2.is_empty() { rq = rq.header("Authorization", format!("Bearer {}", ep.2)); }
+        let mut fut = Box::pin(rq.send());
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let resp = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if tx.send(Ok(axum::body::Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
+                }
+                r = &mut fut => break r,
+            }
+        };
+        let Ok(resp) = resp else { continue };
+        if !resp.status().is_success() { let _ = resp.text().await; continue; }
+        let mut up = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut text = String::new();
+        let mut calls: Vec<Value> = vec![];
+        let mut started = false;
+        let mut rstarted = false;
+        while let Some(chunk) = up.next().await {
+            let Ok(bytes) = chunk else { break };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line: String = buf.drain(..=pos).collect();
+                let line = line.trim();
+                let Some(d) = line.strip_prefix("data:") else { continue };
+                let d = d.trim();
+                if d.is_empty() || d == "[DONE]" { continue; }
+                let Ok(j) = serde_json::from_str::<Value>(d) else { continue };
+                let delta = &j["choices"][0]["delta"];
+                if let Some(r) = delta["reasoning_content"].as_str() {
+                    if !r.is_empty() {
+                        if !rstarted {
+                            rstarted = true;
+                            let pre = if emitted { format!("\n\n【{name}】思考：") } else { format!("【{name}】思考：") };
+                            emitted = true;
+                            tx_json(&tx, env(json!({"reasoning_content": pre}), json!(null))).await;
+                        }
+                        tx_json(&tx, env(json!({"reasoning_content": r}), json!(null))).await;
+                    }
+                }
+                if let Some(c) = delta["content"].as_str() {
+                    if !c.is_empty() {
+                        if !started {
+                            started = true;
+                            let pre = if emitted { format!("\n\n【{name}】") } else { format!("【{name}】") };
+                            emitted = true;
+                            tx_json(&tx, env(json!({"content": pre}), json!(null))).await;
+                        }
+                        text.push_str(c);
+                        tx_json(&tx, env(json!({"content": c}), json!(null))).await;
+                        live_emit(json!({"kind": "delta", "team_id": tid, "session": skey, "member": name, "text": c}));
+                    }
+                }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        while calls.len() <= idx { calls.push(json!({"id": "", "name": "", "args": ""})); }
+                        let slot = &mut calls[idx];
+                        if let Some(id) = tc["id"].as_str() {
+                            if !id.is_empty() { slot["id"] = json!(id); }
+                        }
+                        if let Some(nm) = tc["function"]["name"].as_str() {
+                            if !nm.is_empty() { slot["name"] = json!(nm); }
+                        }
+                        if let Some(a) = tc["function"]["arguments"].as_str() {
+                            let cur = slot["args"].as_str().unwrap_or("").to_string();
+                            slot["args"] = json!(format!("{cur}{a}"));
+                        }
+                    }
+                }
+            }
+        }
+        if !calls.is_empty() {
+            let mut out: Vec<Value> = vec![];
+            for c in calls.iter() {
+                if c["name"].as_str().unwrap_or("").is_empty() { continue; }
+                let i = out.len();
+                out.push(json!({"index": i,
+                    "id": format!("call_{}_{}", i, unix_secs() % 1_000_000),
+                    "type": "function",
+                    "function": {"name": c["name"], "arguments": c["args"]}}));
+            }
+            if !out.is_empty() {
+                if !started {
+                    let pre = if emitted { format!("\n\n【{name}】") } else { format!("【{name}】") };
+                    emitted = true;
+                    tx_json(&tx, env(json!({"content": pre}), json!(null))).await;
+                }
+                live_emit(json!({"kind": "tool", "team_id": tid, "session": skey, "member": name, "calls": out.clone()}));
+                let tool_txt = out.iter().map(|c| c["function"]["name"].as_str().unwrap_or("")).collect::<Vec<_>>().join(", ");
+                sess_msgs.push(json!({"role": "tool", "kind": "tool", "name": name, "content": format!("调用工具：{tool_txt}")}));
+                let names = out.iter().map(|c| c["function"]["name"].as_str().unwrap_or("")).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+                if !names.is_empty() {
+                    let pre = if emitted { format!("\n\n🔧 {name} 调用工具：{names}\n") } else { format!("🔧 {name} 调用工具：{names}\n") };
+                    emitted = true;
+                    tx_json(&tx, env(json!({"content": pre}), json!(null))).await;
+                }
+                for tc in out { tx_json(&tx, env(json!({"tool_calls": [tc]}), json!(null))).await; }
+                tx_json(&tx, env(json!({}), json!("tool_calls"))).await;
+                sessions::append(&skey, &sess_msgs);
+                live_emit(json!({"kind": "done", "team_id": tid, "session": skey}));
+                let _ = tx.send(Ok(axum::body::Bytes::from("data: [DONE]\n\n"))).await;
+                return;
+            }
+        }
+        if !text.trim().is_empty() {
+            room.push((name.clone(), text.clone()));
+            sess_msgs.push(json!({"role": "assistant", "kind": "content", "name": name, "content": text}));
+        }
+        live_emit(json!({"kind": "member_done", "team_id": tid, "member": name}));
+    }
+    if !emitted {
+        tx_json(&tx, env(json!({"content": "（团队当前没有可用成员，请检查实例是否已拉起。）"}), json!(null))).await;
+    }
+    sessions::append(&skey, &sess_msgs);
+    live_emit(json!({"kind": "done", "team_id": tid, "session": skey}));
+    tx_json(&tx, env(json!({}), json!("stop"))).await;
+    let _ = tx.send(Ok(axum::body::Bytes::from("data: [DONE]\n\n"))).await;
+}
+
+async fn chat_team(app: Arc<App>, team: Value, req: &ChatReq, show_team: bool) -> Response {
+    let user_all = req.messages.iter().filter(|m| m["role"] == "user")
+        .map(|m| msg_text(&m["content"])).filter(|t| !t.trim().is_empty()).collect::<Vec<_>>();
+    let user = user_all.join("\n\n");
+    let _ = std::fs::write("/tmp/moestrata-team-last.json", json!({"messages": req.messages, "user": user}).to_string());
+    if user.is_empty() { return (StatusCode::BAD_REQUEST, "团队请求缺 user").into_response(); }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
+    let app2 = app.clone(); let team2 = team.clone();
+    let msgs = req.messages.clone();
+    tokio::spawn(async move {
+        if let Err(e) = team_run(app2, team2, user, msgs, true, show_team, tx.clone()).await {
+            tx_json(&tx, json!({"error": e})).await;
+        }
+        let _ = tx.send(Ok(axum::body::Bytes::from("data: [DONE]\n\n"))).await;
+    });
+    if req.stream {
+        let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        return Response::builder().status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache").body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    // 非流式：收集正文
+    let mut content = String::new();
+    let mut rx = rx;
+    while let Some(Ok(b)) = rx.recv().await {
+        let line = String::from_utf8_lossy(&b).to_string();
+        for part in line.split("\n\n") {
+            if let Some(d) = part.trim().strip_prefix("data:") {
+                if let Ok(j) = serde_json::from_str::<Value>(d.trim()) {
+                    if let Some(c) = j["choices"][0]["delta"]["content"].as_str() { content.push_str(c); }
+                }
+            }
+        }
+    }
+    Json(json!({"id":"team","object":"chat.completion","model":team["name"],"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}})).into_response()
 }
 
 async fn api_v1_models(State(app): State<Arc<App>>) -> Json<Value> {
@@ -3622,22 +4763,49 @@ async fn api_v1_models(State(app): State<Arc<App>>) -> Json<Value> {
         data.push(json!({"id": m.id, "object": "model", "owned_by": "moestrata",
                          "name": m.name, "engine": m.engine, "alive": alive, "port": m.port}));
     }
+    let insts = app.instances.lock().await.clone();
+    let clouds = load_cloud();
     for t in load_teams() {
-        data.push(json!({"id": format!("team:{}", t["id"].as_str().unwrap_or("")), "object": "model",
-            "owned_by": "moestrata-team", "name": t["name"], "team": true}));
+        let tname = t["name"].as_str().unwrap_or("团队").to_string();
+        let mut ctx: u64 = 0;
+        for m in t["members"].as_array().cloned().unwrap_or_default() {
+            let src = m["source"].as_str().unwrap_or("");
+            if let Some(id) = src.strip_prefix("local:") {
+                if let Some(i) = insts.iter().find(|x| x.id == id) { ctx = ctx.max(i.ctx as u64); }
+            } else if let Some(id) = src.strip_prefix("cloud:") {
+                if let Some(c) = clouds.iter().find(|x| x.id == id) {
+                    let model = m["model"].as_str().filter(|x| !x.is_empty()).unwrap_or(&c.model);
+                    if let Some(v) = c.models.get(model).and_then(|p| p["ctx"].as_u64()) { ctx = ctx.max(v); }
+                }
+            }
+        }
+        data.push(json!({"id": tname, "object": "model", "owned_by": "moestrata-team",
+            "name": t["name"], "team": true, "team_id": t["id"], "context_length": ctx}));
     }
     Json(json!({"object": "list", "data": data}))
 }
 
 async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
     let wanted = body["model"].as_str().unwrap_or("").to_string();
-    if let Some(tid) = wanted.strip_prefix("team:") {
-        let team = load_teams().into_iter().find(|t| t["id"].as_str() == Some(tid));
-        let Some(team) = team else { return (StatusCode::NOT_FOUND, "没有这个团队").into_response() };
+    let team_hit = if let Some(tid) = wanted.strip_prefix("team:") {
+        load_teams().into_iter().find(|t| t["id"].as_str() == Some(tid))
+    } else {
+        load_teams().into_iter().find(|t| t["name"].as_str() == Some(wanted.as_str()))
+    };
+    if let Some(team) = team_hit {
+        let has_tools = body.get("tools").and_then(|t| t.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+            || body["messages"].as_array().map(|a| a.iter().any(|m| {
+                m["role"].as_str() == Some("tool")
+                    || m.get("tool_calls").and_then(|t| t.as_array()).map(|x| !x.is_empty()).unwrap_or(false)
+            })).unwrap_or(false)
+            || body.get("tool_choice").map(|v| !v.is_null()).unwrap_or(false);
+        if has_tools {
+            return team_tool_round(app, team, body).await;
+        }
         let req = ChatReq { instance: wanted.clone(), model: wanted.clone(), messages: body["messages"].as_array().cloned().unwrap_or_default(),
-            stream: true, advanced: false, adv_perm: String::new(), adv_web: false, adv_reason: false, reasoning: false,
-            max_tokens: body["max_tokens"].as_u64() };
-        return chat_team(app.clone(), team, &req).await;
+            stream: body["stream"].as_bool().unwrap_or(false), advanced: false, adv_perm: String::new(), adv_web: false,
+            adv_reason: false, reasoning: false, max_tokens: body["max_tokens"].as_u64() };
+        return chat_team(app.clone(), team, &req, false).await;
     }
     let Some(inst) = pick_instance(&app, &wanted).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
@@ -3762,6 +4930,7 @@ models:
 }
 
 /// 生成 DSH 可用的 provider 片段（复制进 cordis.patch.yml 即可）。
+
 async fn api_dsh_provider() -> Json<Value> {
     let yml = format!(
 "- id: llm-pi-ai\n  config:\n    providers:\n      moestrata:\n        baseURL: http://127.0.0.1:8788/v1\n        apiKey: local-moestrata\n        models:\n          - id: qwen38-nvfp4\n            name: Qwen3.8-Flash-Next NVFP4 · MoeStrata\n            contextWindow: 327680\n            maxTokens: 65536\n            reasoningEfforts: {{low: low, medium: medium, high: high, xhigh: xhigh}}\n            input: [text, image]\n");
@@ -3769,7 +4938,6 @@ async fn api_dsh_provider() -> Json<Value> {
         "note": "把 providers 里这一段并进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 llm-pi-ai 条目，重启 DSH 生效"}))
 }
 
-// ---------------------------------------------------------------- chat (SSE 直通引擎)
 #[derive(Deserialize)]
 struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: String,
                  messages: Vec<Value>, #[serde(default)] stream: bool,
@@ -3821,11 +4989,16 @@ fn agent_path_ok(p: &std::path::Path) -> bool {
 }
 
 async fn agent_exec(app: &Arc<App>, perm: &str, name: &str, args: &Value) -> Value {
+    let ws = crate::paths::home().join("workspace");
+    agent_exec_in(app, perm, name, args, &ws).await
+}
+async fn agent_exec_in(app: &Arc<App>, perm: &str, name: &str, args: &Value, ws: &std::path::Path) -> Value {
     match name {
         "fs_list" => {
             let path = args["path"].as_str().unwrap_or("");
             if path.is_empty() { return json!({"error":"缺 path"}); }
-            let p = std::path::Path::new(path);
+            let pb = if std::path::Path::new(path).is_absolute() { std::path::PathBuf::from(path) } else { ws.join(path) };
+            let p = pb.as_path();
             if !agent_path_ok(p) { return json!({"error":"路径不在允许范围（用户目录或 /data）"}); }
             let Ok(rd) = std::fs::read_dir(p) else { return json!({"error":"目录不存在或不可读"}); };
             let mut items = vec![];
@@ -3839,7 +5012,8 @@ async fn agent_exec(app: &Arc<App>, perm: &str, name: &str, args: &Value) -> Val
         }
         "fs_read" => {
             let path = args["path"].as_str().unwrap_or("");
-            let p = std::path::Path::new(path);
+            let pb = if std::path::Path::new(path).is_absolute() { std::path::PathBuf::from(path) } else { ws.join(path) };
+            let p = pb.as_path();
             if !agent_path_ok(p) { return json!({"error":"路径不在允许范围（用户目录或 /data）"}); }
             let Ok(md) = std::fs::metadata(p) else { return json!({"error":"文件不存在"}) };
             if md.is_dir() { return json!({"error":"这是目录，用 fs_list"}); }
@@ -3856,18 +5030,21 @@ async fn agent_exec(app: &Arc<App>, perm: &str, name: &str, args: &Value) -> Val
             if perm != "workspace" && perm != "full" { return json!({"error":"当前权限不允许写文件"}); }
             let path = args["path"].as_str().unwrap_or("");
             let content = args["content"].as_str().unwrap_or("");
-            let p = std::path::Path::new(path);
-            let ws = crate::paths::home().join("workspace");
+            let pb = if std::path::Path::new(path).is_absolute() { std::path::PathBuf::from(path) } else { ws.join(path) };
+            let p = pb.as_path();
             if perm == "workspace" {
-                let ok = p.canonicalize().map(|c| c.starts_with(&ws)).unwrap_or(false)
-                    || path.starts_with(ws.to_string_lossy().as_ref());
-                if !ok { return json!({"error":format!("workspace 权限只能写 {}", ws.display())}); }
+                let base = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+                let target = p.canonicalize().unwrap_or_else(|_| {
+                    let parent = p.parent().and_then(|d| d.canonicalize().ok());
+                    match (parent, p.file_name()) { (Some(d), Some(n)) => d.join(n), _ => p.to_path_buf() }
+                });
+                if !target.starts_with(&base) { return json!({"error":format!("workspace 权限只能写 {}", ws.display())}); }
             } else if !agent_path_ok(p) {
                 return json!({"error":"路径不在允许范围"});
             }
             if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
             match std::fs::write(p, content) {
-                Ok(_) => json!({"path": path, "bytes": content.len(), "ok": true}),
+                Ok(_) => json!({"path": p.to_string_lossy(), "bytes": content.len(), "ok": true}),
                 Err(e) => json!({"error": e.to_string()}),
             }
         }
@@ -3996,11 +5173,12 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
         .body(Body::from(out)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+
 async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Response {
     if let Some(tid) = req.instance.strip_prefix("team:") {
         let team = load_teams().into_iter().find(|t| t["id"].as_str() == Some(tid));
         let Some(team) = team else { return (StatusCode::NOT_FOUND, "没有这个团队").into_response() };
-        return chat_team(app.clone(), team, &req).await;
+        return chat_team(app.clone(), team, &req, true).await;
     }
     if let Some(cid) = req.instance.strip_prefix("cloud:") {
         let Some(c) = load_cloud().into_iter().find(|x| x.id == cid) else {
@@ -4121,8 +5299,161 @@ async fn api_health() -> Json<Value> {
     Json(json!({"ok": true, "app": "MoeStrata", "version": env!("CARGO_PKG_VERSION"), "ts": now()}))
 }
 
+async fn diagnostics_data(app: &Arc<App>) -> Value {
+    let insts: Vec<Value> = app.instances.lock().await.iter().map(|i| json!({
+        "id": i.id, "name": i.name, "engine": i.engine, "model": i.model_file,
+        "ctx": i.ctx, "kv": i.kv, "ubatch": i.ubatch, "batch": i.batch,
+        "threads": i.threads, "ncmoe": i.ncmoe, "gpu": i.gpu, "url": i.url
+    })).collect();
+    let mut reports: Vec<String> = vec![];
+    if let Ok(rd) = std::fs::read_dir(crate::paths::home().join("tuning")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.ends_with(".json") { reports.push(n); }
+        }
+    }
+    reports.sort(); reports.reverse(); reports.truncate(40);
+    let sys = system::report_cached(false);
+    json!({
+        "generated": unix_secs(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "errors": diag::list(),
+        "instances": insts,
+        "tuning_reports": reports,
+        "system": sys["data"]
+    })
+}
+
+async fn api_diagnostics(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"ok": true, "data": diagnostics_data(&app).await}))
+}
+
+async fn api_diagnostics_export(State(app): State<Arc<App>>) -> Response {
+    let body = serde_json::to_string_pretty(&diagnostics_data(&app).await).unwrap_or_default();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=moestrata-diagnostics.json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn diag_endpoint() -> String {
+    std::fs::read_to_string(paths::config("diagnostics.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["endpoint"].as_str().map(|x| x.to_string()))
+        .unwrap_or_default()
+}
+
+async fn api_diagnostics_upload(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
+    let endpoint = body["endpoint"].as_str().filter(|x| !x.trim().is_empty())
+        .map(|x| x.to_string()).unwrap_or_else(diag_endpoint);
+    if endpoint.trim().is_empty() {
+        return Json(json!({"ok": false, "say": "没有配置诊断收集地址（config/diagnostics.json 或请求里的 endpoint）"}));
+    }
+    let data = diagnostics_data(&app).await;
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(20)).build();
+    let Ok(cli) = cli else { return Json(json!({"ok": false, "say": "HTTP 客户端创建失败"})); };
+    match cli.post(&endpoint).json(&data).send().await {
+        Ok(r) if r.status().is_success() => Json(json!({"ok": true, "status": r.status().as_u16()})),
+        Ok(r) => Json(json!({"ok": false, "say": format!("收集端返回 {}", r.status())})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+fn ver_tuple(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v').split(['.', '-']).filter_map(|x| x.parse::<u64>().ok()).collect()
+}
+
+fn repo_root() -> Option<std::path::PathBuf> {
+    let cands = [std::env::var("MOESTRATA_REPO").ok().map(std::path::PathBuf::from),
+        Some(std::path::PathBuf::from("/home/qianzhe/moestrata")),
+        std::env::current_dir().ok()];
+    for c in cands.into_iter().flatten() {
+        if c.join(".git").exists() { return Some(c); }
+    }
+    None
+}
+
+fn git_head(repo: &std::path::Path) -> String {
+    std::process::Command::new("git").arg("-C").arg(repo).args(["rev-parse", "--short", "HEAD"]).output()
+        .ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+async fn api_version() -> Json<Value> {
+    let cur = env!("CARGO_PKG_VERSION").to_string();
+    let repo = repo_root();
+    let commit = repo.as_ref().map(|r| git_head(r)).unwrap_or_default();
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap();
+    let url = "https://api.github.com/repos/humbletime/MoeStrata/releases/latest";
+    let mut latest = String::new(); let mut release_url = "https://github.com/humbletime/MoeStrata/releases".to_string();
+    let mut notes = String::new();
+    if let Ok(r) = cli.get(url).header("User-Agent", "MoeStrata").send().await {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<Value>().await {
+                latest = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+                if let Some(u) = v["html_url"].as_str() { release_url = u.to_string(); }
+                notes = v["body"].as_str().unwrap_or("").chars().take(1200).collect();
+            }
+        }
+    }
+    if latest.is_empty() {
+        let out = std::process::Command::new("git")
+            .args(["ls-remote", "--tags", "https://github.com/humbletime/MoeStrata.git"])
+            .output();
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let mut best = String::new();
+            for line in txt.lines() {
+                if let Some(t) = line.split("refs/tags/").nth(1) {
+                    let t = t.trim().trim_end_matches("^{}").trim_start_matches('v');
+                    if ver_tuple(t) > ver_tuple(&best) { best = t.to_string(); }
+                }
+            }
+            latest = best;
+        }
+    }
+    if latest.is_empty() {
+        let tags = "https://api.github.com/repos/humbletime/MoeStrata/tags";
+        if let Ok(r) = cli.get(tags).header("User-Agent", "MoeStrata").send().await {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>().await {
+                    latest = v[0]["name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+                }
+            }
+        }
+    }
+    let update = !latest.is_empty() && ver_tuple(&latest) > ver_tuple(&cur);
+    Json(json!({
+        "ok": true, "version": cur, "commit": commit,
+        "latest": latest, "update_available": update,
+        "release_url": release_url, "notes": notes,
+        "can_update": repo.is_some(),
+        "repo": repo.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    }))
+}
+
+async fn api_version_update() -> Json<Value> {
+    let Some(repo) = repo_root() else {
+        return Json(json!({"ok": false, "say": "当前是打包安装，没有 Git 工作区；请从 releases 下载覆盖。"}));
+    };
+    let out = std::process::Command::new("git").arg("-C").arg(&repo)
+        .args(["pull", "--ff-only"])
+        .output();
+    match out {
+        Ok(o) => {
+            let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            Json(json!({"ok": o.status.success(), "say": if o.status.success() { "已更新源码；请重新编译并重启服务".to_string() } else { "更新失败".to_string() }, "log": text.chars().take(3000).collect::<String>()}))
+        }
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    diag::install_panic_hook();
     // 本机引擎一般不在系统 PATH 里，启动时补上常见目录
     {
         let mut path = std::env::var("PATH").unwrap_or_default();
@@ -4160,6 +5491,11 @@ async fn main() -> Result<()> {
     let ui = ServeDir::new(ui_dir.to_string_lossy().to_string());
     let router = Router::new()
         .route("/api/health", get(api_health))
+        .route("/api/diagnostics", get(api_diagnostics))
+        .route("/api/diagnostics/export", get(api_diagnostics_export))
+        .route("/api/diagnostics/upload", post(api_diagnostics_upload))
+        .route("/api/version", get(api_version))
+        .route("/api/version/update", post(api_version_update))
         .route("/api/engines", get(api_engines))
         .route("/api/instances", get(api_instances).post(api_instances_save))
         .route("/api/sessions", get(api_sessions).post(api_session_create))
@@ -4173,6 +5509,8 @@ async fn main() -> Result<()> {
         .route("/api/instances/:id/tune_status", get(api_tune_status))
         .route("/api/tuning/settings", get(api_tuning_settings).post(api_tuning_settings_set))
         .route("/api/teams", get(api_teams_get).post(api_teams_save))
+        .route("/api/team/live", get(api_team_live))
+        .route("/api/team/ws", get(api_team_ws).post(api_team_ws_set))
         .route("/api/teams/delete", post(api_teams_delete))
         .route("/api/instances/:id/tune_strategy", get(api_tune_strategy))
         .route("/api/instances/:id/tune_plan", post(api_tune_plan))
@@ -4222,6 +5560,13 @@ async fn main() -> Result<()> {
         .route("/api/downloads/:id", axum::routing::delete(api_download_delete))
         .route("/api/open", get(api_open_path))
         .route("/api/file", get(api_file))
+        .route("/api/preview", get(api_file_preview))
+        .route("/api/workspaces", get(api_workspaces))
+        .route("/api/fs/browse", get(api_fs_browse))
+        .route("/api/workspace/link", post(api_workspace_link))
+        .route("/api/fs/mkdir", post(api_fs_mkdir))
+        .route("/api/workspace/list", get(api_workspace_list))
+        .route("/api/workspace/create", post(api_workspace_create))
         .route("/api/downloads/pause", post(api_download_pause))
         .route("/api/downloads/resume", post(api_download_resume))
         .route("/api/downloads/switch_source", post(api_download_switch))

@@ -63,7 +63,7 @@ async function ensureBackend() {
 
 function create() {
   const win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 1040, minHeight: 660,
+    width: 1440, height: 810, minWidth: 960, minHeight: 540,
     backgroundColor: '#0d0d0f',
     title: 'MoeStrata',
     icon: ICON,
@@ -77,6 +77,21 @@ function create() {
     },
   });
   win.setIcon(ICON);
+  // 固定 16:9：支持 setAspectRatio 的平台直接锁比例，Linux 用 resize 兜底
+  const RATIO = 16 / 9;
+  try { win.setAspectRatio(RATIO); } catch (e) {}
+  let _ratioGuard = false;
+  win.on('resize', () => {
+    if (_ratioGuard) return;
+    if (win.isMaximized() || win.isFullScreen()) return;
+    const [w, h] = win.getSize();
+    const target = Math.round(w * 9 / 16);
+    if (Math.abs(h - target) > 2) {
+      _ratioGuard = true;
+      try { win.setSize(w, target); } catch (e) {}
+      setTimeout(() => { _ratioGuard = false; }, 60);
+    }
+  });
   const __ui = (process.env.LM_AGENT_URL || `http://127.0.0.1:${PORT}/`) + '?ui=' + Date.now();
   win.webContents.session.clearCache().catch(() => {}).finally(() => win.loadURL(__ui));
   win.webContents.on('did-finish-load', () => {
