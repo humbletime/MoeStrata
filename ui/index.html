@@ -4778,6 +4778,11 @@ async function engAssets(id){
 }
 function osTag(os){ return {linux:"Linux",win:"Windows",macos:"macOS",android:"Android",ios:"iOS",other:"其它"}[os]||os; }
 
+function retryEngineDownload(id){
+  const b=document.querySelector(`[data-dlu="${CSS.escape(id)}"]`)||document.querySelector(`[data-dl="${CSS.escape(id)}"]`);
+  if(!b){ toast('找不到下载按钮，请在下载页重试','warn'); return; }
+  b.click();
+}
 function installWatch(id){
   let n=0;
   const box=document.querySelector('#eng_inst_'+CSS.escape(id));
@@ -4809,7 +4814,8 @@ function installWatch(id){
       } else if(st.phase==='failed'){
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name" style="color:var(--err)">✕ 安装失败 · ${esc(id)}</span><span>${esc(st.say||'')}</span></div></div>`;
       } else if(job && job.state==='failed'){
-        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name" style="color:var(--err)">✕ 下载失败 · ${esc(id)}</span><span>${esc(job.say||'部分分片失败，可到下载页重试')}</span></div></div>`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name" style="color:var(--err)">✕ 下载失败 · ${esc(id)}</span><span>${esc(job.say||'部分分片失败')}</span></div>
+          <button class="btn sm" style="margin-top:6px" onclick="retryEngineDownload('${esc(id)}')">重试更新</button></div>`;
       } else {
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>准备安装/更新 · ${esc(id)}</span><span>${esc(st.say||'排队中…')}</span></div></div>`;
       }

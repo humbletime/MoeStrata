@@ -575,15 +575,15 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
         // 并发拉取
         let files = file.clone(); let db = done_bytes.clone();
         let jobs4 = jobs2.clone(); let id4 = id2.clone();
-        let real2 = real.clone(); let cli2 = cli.clone();
+        let real2 = real.clone(); let orig2 = url.clone(); let cli2 = cli.clone();
         let mask = Arc::new(tokio::sync::Mutex::new(done_mask.clone()));
         let sem = Arc::new(tokio::sync::Semaphore::new(threads));
         let mut tasks = vec![];
         for i in 0..nchunks {
             if done_mask[i as usize] { continue; }
             let meta4 = meta.clone();
-            let (files, db, jobs4, id4, real2, cli2, mask, meta4) =
-                (files.clone(), db.clone(), jobs4.clone(), id4.clone(), real2.clone(), cli2.clone(), mask.clone(), meta4);
+            let (files, db, jobs4, id4, real2, orig2, cli2, mask, meta4) =
+                (files.clone(), db.clone(), jobs4.clone(), id4.clone(), real2.clone(), orig2.clone(), cli2.clone(), mask.clone(), meta4);
             let sem2 = sem.clone();
             tasks.push(tokio::spawn(async move {
                 let _permit = sem2.acquire().await.ok()?;
@@ -591,7 +591,9 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                 let mut off = start;
                 let mut attempt = 0;
                 loop {
-                    let r = cli2.get(&real2).header("Range", format!("bytes={off}-{en}"))
+                    // 代理源失败时交替回退直连，避免某条镜像整体挂掉就判定下载失败
+                    let try_url = if attempt % 2 == 1 { &orig2 } else { &real2 };
+                    let r = cli2.get(try_url).header("Range", format!("bytes={off}-{en}"))
                         .header("User-Agent", "MoeStrata/0.2").send().await;
                     match r {
                         Ok(resp) if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
