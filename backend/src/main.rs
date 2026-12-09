@@ -2456,7 +2456,7 @@ async fn stop_other_instances(app: &Arc<App>, keep: &str) {
 }
 
 async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai_candidates: Vec<Value>) {
-    let url = inst0.url.clone();
+    let mut url = inst0.url.clone();
     let dir = paths::home().join("tuning"); let _ = std::fs::create_dir_all(&dir);
     let stamp = chrono_now();
 
@@ -2487,9 +2487,30 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     stop_other_instances(&app, &id).await;
     log!("已停止其他运行中的实例，为调优释放显存/内存".to_string());
 
-    // 实例可能刚拉起：先等健康，避免基线直接失败成 0
-    if !wait_health(&url, 45).await {
-        log!("实例 45 秒内没就绪，仍尝试基线测速…".to_string());
+    // 目标实例可能已停止（url 仍在，但进程没了）：先真正拉起，否则基线必然失败
+    let hostport = url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    if std::net::TcpStream::connect(&hostport).is_err() {
+        log!("目标实例未运行，正在启动实例…".to_string());
+        let r = api_start(State(app.clone()), AxPath(id.clone())).await;
+        let say = r.0["say"].as_str().unwrap_or("启动失败").to_string();
+        if r.0["ok"].as_bool() == Some(false) {
+            log!(format!("实例启动失败：{}", say));
+            diag::record("tune", &format!("{} 实例启动失败：{}", id, say));
+            upd!(json!({"phase":"done", "stage":-1, "stage_label":"实例启动失败", "done":0, "total":0,
+                "error": format!("实例启动失败：{}", say), "finished": unix_secs(),
+                "baseline_tps":0.0, "best_tps":0.0}));
+            return;
+        }
+        if let Some(u) = r.0["url"].as_str().filter(|x| !x.is_empty()) { url = u.to_string(); }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    if !wait_health(&url, 180).await {
+        let say = "实例 3 分钟内没有就绪，调优未开始".to_string();
+        log!(say.clone());
+        diag::record("tune", &format!("{} {}", id, say));
+        upd!(json!({"phase":"done", "stage":-1, "stage_label":"实例启动失败", "done":0, "total":0,
+            "error": say, "finished": unix_secs(), "baseline_tps":0.0, "best_tps":0.0}));
+        return;
     }
     let base_bench = bench_decode(&url, 160).await;
     let base_tps = base_bench["decode_tps"].as_f64().unwrap_or(0.0);
