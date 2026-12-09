@@ -404,6 +404,13 @@ async fn api_engine_source_status(Query(q): Query<HashMap<String, String>>) -> J
                 "build_hint": "多数引擎：cmake -B build && cmake --build build -j；Python 引擎：pip install -e ."}))
 }
 
+async fn engine_instance_names(app: &Arc<App>, engine: &str) -> Vec<String> {
+    app.instances.lock().await.iter()
+        .filter(|i| i.engine == engine && !i.url.is_empty())
+        .map(|i| if i.name.is_empty() { i.id.clone() } else { i.name.clone() })
+        .collect()
+}
+
 async fn stop_engine_instances(app: &Arc<App>, engine: &str) {
     let list = app.instances.lock().await.clone();
     for i in list {
@@ -452,7 +459,9 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
             let app3 = app.clone();
             let eng_stop = engine.clone();
             tokio::spawn(async move {
-                install::set_phase(&eng_stop, "stopping", 5, "正在停止使用该引擎的实例…");
+                let names = engine_instance_names(&app3, &eng_stop).await;
+                install::set_phase(&eng_stop, "stopping", 5,
+                    &format!("需要停止 {} 个正在使用该引擎的实例：{}；正在停止…", names.len(), names.join("、")));
                 stop_engine_instances(&app3, &eng_stop).await;
                 let ok = tokio::task::spawn_blocking(move || install::install(&e2, &n2))
                     .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
@@ -477,7 +486,9 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
                 let st = { let m = app2.jobs.lock().await; m.get(&job2).map(|j| j.state.clone()) };
                 match st.as_deref() {
                     Some("done") => {
-                        install::set_phase(&engine2, "stopping", 5, "正在停止使用该引擎的实例…");
+                        let names = engine_instance_names(&app2, &engine2).await;
+                        install::set_phase(&engine2, "stopping", 5,
+                            &format!("需要停止 {} 个正在使用该引擎的实例：{}；正在停止…", names.len(), names.join("、")));
                         stop_engine_instances(&app2, &engine2).await;
                         let (e3, n3) = (engine2.clone(), name2.clone());
                         let ok = tokio::task::spawn_blocking(move || install::install(&e3, &n3))

@@ -4785,6 +4785,7 @@ function retryEngineDownload(id){
 }
 function installWatch(id){
   let n=0;
+  const t0=Date.now(); let lastPhase='';
   const box=document.querySelector('#eng_inst_'+CSS.escape(id));
   if(box) box.innerHTML=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>安装/更新 · ${esc(id)}</span><span>准备中…</span></div></div>`;
   const tick=async()=>{
@@ -4792,6 +4793,7 @@ function installWatch(id){
     const ds=await j('/api/downloads').catch(()=>({jobs:[]}));
     const job=(ds.jobs||[]).find(j=>j.engine===id);
     if(!st) return;
+    if(st.phase && st.phase!==lastPhase){ lastPhase=st.phase; if(st.phase==='stopping') toast(st.say||'正在停止相关实例…','warn'); }
     const el=document.querySelector('#eng_inst_'+CSS.escape(id));
     if(el){
       let html='';
@@ -4800,17 +4802,17 @@ function installWatch(id){
         const pct=st.pct||0;
         html=`<div class="job" style="margin-top:8px"><div class="job-head">
           <span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>${esc(st.say||'安装/更新中')} · ${esc(id)}</span>
-          <span>${pct}%</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+          <span>${pct}% · 已等待 ${Math.round((Date.now()-t0)/1000)}s</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
       } else if(job && ['running','queued','paused'].includes(job.state)){
         const pct=job.total?Math.round(job.done*100/job.total):0;
         const size=job.total?`${(job.done/1048576).toFixed(1)} / ${(job.total/1048576).toFixed(1)} MB`:`${(job.done/1048576).toFixed(1)} MB`;
         html=`<div class="job" style="margin-top:8px"><div class="job-head">
           <span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载 · ${esc(id)}</span>
-          <span>${esc(job.state)} · ${size}</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+          <span>${esc(job.state)} · ${size} · 已等待 ${Math.round((Date.now()-t0)/1000)}s</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
       } else if(st.phase==='stopping'){
-        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>${esc(st.say||'正在停止实例…')} · ${esc(id)}</span><span></span></div></div>`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>${esc(st.say||'正在停止实例…')} · ${esc(id)}</span><span>已等待 ${Math.round((Date.now()-t0)/1000)}s</span></div></div>`;
       } else if(job && job.state==='done' && st.phase!=='done'){
-        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载完成，准备解包 · ${esc(id)}</span><span></span></div></div>`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载完成，准备解包 · ${esc(id)}</span><span>已等待 ${Math.round((Date.now()-t0)/1000)}s</span></div></div>`;
       } else if(st.phase==='done'){
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name">✓ 安装/更新完成 · ${esc(id)}</span><span>100%</span></div><div class="bar"><i style="width:100%"></i></div></div>`;
       } else if(st.phase==='failed'){
@@ -4819,7 +4821,7 @@ function installWatch(id){
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name" style="color:var(--err)">✕ 下载失败 · ${esc(id)}</span><span>${esc(job.say||'部分分片失败')}</span></div>
           <button class="btn sm" style="margin-top:6px" onclick="retryEngineDownload('${esc(id)}')">重试更新</button></div>`;
       } else {
-        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>准备安装/更新 · ${esc(id)}</span><span>${esc(st.say||'排队中…')}</span></div></div>`;
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>准备安装/更新 · ${esc(id)}</span><span>${esc(st.say||'排队中…')} · 已等待 ${Math.round((Date.now()-t0)/1000)}s</span></div></div>`;
       }
       el.innerHTML=html;
     }
