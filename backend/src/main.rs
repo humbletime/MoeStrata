@@ -404,6 +404,15 @@ async fn api_engine_source_status(Query(q): Query<HashMap<String, String>>) -> J
                 "build_hint": "多数引擎：cmake -B build && cmake --build build -j；Python 引擎：pip install -e ."}))
 }
 
+async fn stop_engine_instances(app: &Arc<App>, engine: &str) {
+    let list = app.instances.lock().await.clone();
+    for i in list {
+        if i.engine == engine && !i.url.is_empty() {
+            let _ = api_stop(State(app.clone()), AxPath(i.id.clone())).await;
+        }
+    }
+}
+
 async fn restart_engine_instances(app: &Arc<App>, engine: &str) {
     let list = app.instances.lock().await.clone();
     for i in list {
@@ -441,7 +450,9 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
             install::queued(&engine);
             let (e2, n2) = (engine.clone(), name.clone());
             let app3 = app.clone();
+            let eng_stop = engine.clone();
             tokio::spawn(async move {
+                stop_engine_instances(&app3, &eng_stop).await;
                 let ok = tokio::task::spawn_blocking(move || install::install(&e2, &n2))
                     .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
                 if ok { restart_engine_instances(&app3, &engine).await; }
@@ -465,6 +476,7 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
                 let st = { let m = app2.jobs.lock().await; m.get(&job2).map(|j| j.state.clone()) };
                 match st.as_deref() {
                     Some("done") => {
+                        stop_engine_instances(&app2, &engine2).await;
                         let (e3, n3) = (engine2.clone(), name2.clone());
                         let ok = tokio::task::spawn_blocking(move || install::install(&e3, &n3))
                             .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
