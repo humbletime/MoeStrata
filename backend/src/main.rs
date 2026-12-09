@@ -402,14 +402,25 @@ async fn api_engine_native_update(Json(body): Json<Value>) -> Json<Value> {
     let log2 = log_p.clone(); let status2 = status_p.clone();
     let cli_path = cli.clone(); let cli_str = cli.to_string_lossy().to_string();
     tokio::spawn(async move {
-        let out = tokio::process::Command::new(&cli_path)
-            .args(["update", "--yes", "--stop-model", "--start-again", "--output", "jsonl"])
-            .stdout(std::process::Stdio::from(std::fs::File::create(&log2).unwrap()))
-            .stderr(std::process::Stdio::from(std::fs::OpenOptions::new().append(true).open(&log2).unwrap()))
-            .status().await;
-        let ok = out.map(|s| s.success()).unwrap_or(false);
+        let mut ok = false;
+        for attempt in 1..=3 {
+            let logf = std::fs::OpenOptions::new().create(true).append(true).open(&log2).unwrap();
+            let logf2 = logf.try_clone().unwrap();
+            let out = tokio::process::Command::new(&cli_path)
+                .args(["update", "--yes", "--stop-model", "--start-again", "--output", "jsonl"])
+                .stdout(std::process::Stdio::from(logf))
+                .stderr(std::process::Stdio::from(logf2))
+                .status().await;
+            ok = out.map(|s| s.success()).unwrap_or(false);
+            if ok { break; }
+            if attempt < 3 {
+                let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log2)
+                    .and_then(|mut f| { use std::io::Write; writeln!(f, "\n[重试] 官方更新器失败，第 {} 次重试（断点续传）…", attempt) });
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
         let _ = std::fs::write(&status2, json!({"phase": if ok {"done"} else {"failed"},
-            "say": if ok {"官方引擎更新完成"} else {"官方更新器返回失败，看日志"},
+            "say": if ok {"官方引擎更新完成"} else {"官方更新器重试 3 次仍失败，看日志"},
             "finished": unix_secs()}).to_string());
     });
     Json(json!({"ok": true, "say": "已调用 Strata 官方更新器（会先停止模型，完成后拉起）", "cli": cli_str}))
