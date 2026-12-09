@@ -649,8 +649,32 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
             update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
                 j.say = format!("完成 · {avg:.1} MiB · 镜像 {}", if mirror.is_empty(){"直连"}else{mirror.as_str()}); j.eta_s = 0.0; });
         } else {
-            update(&jobs2, &id2, |j| { j.state="failed".into();
-                j.say = format!("部分分段失败（{}/{} 块），已保留断点，可重试", maskv.iter().filter(|x|**x).count(), maskv.len()); });
+            // 分段模式整体失败：自动切单连接整包下载（curl -L 处理 302 和断点），不让用户手动重试
+            update(&jobs2, &id2, |j| { j.state="running".into();
+                j.say = format!("分段失败（{}/{} 块），自动切换单连接重试…", maskv.iter().filter(|x|**x).count(), maskv.len()); });
+            let fb = PathBuf::from(format!("{}.fallback", part.display()));
+            let _ = std::fs::remove_file(&fb);
+            let mut ok = false;
+            for target in [&real, &url] {
+                let st = tokio::process::Command::new("curl")
+                    .args(["-L", "--fail", "--retry", "8", "--retry-delay", "2", "--connect-timeout", "15",
+                           "-A", "MoeStrata/0.2", "-o"]).arg(&fb).arg(target.as_str())
+                    .status().await;
+                let size = std::fs::metadata(&fb).map(|m| m.len()).unwrap_or(0);
+                if st.map(|s| s.success()).unwrap_or(false) && (total == 0 || size == total) { ok = true; break; }
+                let _ = std::fs::remove_file(&fb);
+            }
+            if ok {
+                let _ = std::fs::rename(&fb, &dst);
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(&meta);
+                update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
+                    j.say = "完成 · 单连接重试成功".to_string(); j.eta_s = 0.0; });
+            } else {
+                let _ = std::fs::remove_file(&fb);
+                update(&jobs2, &id2, |j| { j.state="failed".into();
+                    j.say = format!("下载失败（{}/{} 块），单连接重试也未成功", maskv.iter().filter(|x|**x).count(), maskv.len()); });
+            }
         }
         let _ = all_ok;
     });
