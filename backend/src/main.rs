@@ -369,8 +369,61 @@ async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<Strin
     let source_url = format!("https://github.com/{}/archive/refs/tags/{}.tar.gz", def.repo, tag);
     Json(json!({"ok": true, "tag": tag, "repo": def.repo, "count": assets.len(),
                 "os": by_os.keys().cloned().collect::<Vec<_>>(), "assets": assets,
-                "source_only": assets.is_empty(), "source_url": source_url, "build_supported": source_build_supported(&id),
+                "source_only": assets.is_empty(), "source_url": source_url, "build_supported": source_build_supported(&id), "native_update": id == "strata" && strata_cli().is_some(),
                 "installed_file": installed_file}))
+}
+
+fn strata_cli() -> Option<PathBuf> {
+    if let Ok(p) = std::process::Command::new("sh").arg("-c").arg("command -v strata").output() {
+        let s = String::from_utf8_lossy(&p.stdout).trim().to_string();
+        if !s.is_empty() { return Some(PathBuf::from(s)); }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let base = PathBuf::from(home).join(".local/share/strata/components/control");
+    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    for e in std::fs::read_dir(base).ok()?.flatten() {
+        let p = e.path().join("bin/strata");
+        if !p.is_file() { continue; }
+        let v: Vec<u64> = e.file_name().to_string_lossy().split('.').filter_map(|x| x.parse().ok()).collect();
+        if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) { best = Some((v, p)); }
+    }
+    best.map(|(_, p)| p)
+}
+
+async fn api_engine_native_update(Json(body): Json<Value>) -> Json<Value> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    if id != "strata" { return Json(json!({"ok": false, "say": "该引擎没有官方更新器"})); }
+    let Some(cli) = strata_cli() else { return Json(json!({"ok": false, "say": "没有找到 strata 命令"})); };
+    let base = install::engines_root().join(&id);
+    let _ = std::fs::create_dir_all(&base);
+    let status_p = base.join("native-status.json");
+    let log_p = base.join("native-update.log");
+    let _ = std::fs::write(&status_p, json!({"phase":"running","say":"调用官方更新器…","started":unix_secs()}).to_string());
+    let log2 = log_p.clone(); let status2 = status_p.clone();
+    let cli_path = cli.clone(); let cli_str = cli.to_string_lossy().to_string();
+    tokio::spawn(async move {
+        let out = tokio::process::Command::new(&cli_path)
+            .args(["update", "--yes", "--stop-model", "--start-again", "--output", "jsonl"])
+            .stdout(std::process::Stdio::from(std::fs::File::create(&log2).unwrap()))
+            .stderr(std::process::Stdio::from(std::fs::OpenOptions::new().append(true).open(&log2).unwrap()))
+            .status().await;
+        let ok = out.map(|s| s.success()).unwrap_or(false);
+        let _ = std::fs::write(&status2, json!({"phase": if ok {"done"} else {"failed"},
+            "say": if ok {"官方引擎更新完成"} else {"官方更新器返回失败，看日志"},
+            "finished": unix_secs()}).to_string());
+    });
+    Json(json!({"ok": true, "say": "已调用 Strata 官方更新器（会先停止模型，完成后拉起）", "cli": cli_str}))
+}
+
+async fn api_engine_native_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").map(|s| s.as_str()).unwrap_or("strata");
+    let base = install::engines_root().join(id);
+    let st = std::fs::read_to_string(base.join("native-status.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"phase":"idle"}));
+    let tail = std::fs::read_to_string(base.join("native-update.log")).ok()
+        .map(|t| t.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    Json(json!({"ok": true, "status": st, "log_tail": tail}))
 }
 
 async fn api_engine_build(Json(body): Json<Value>) -> Json<Value> {
@@ -5730,6 +5783,8 @@ async fn main() -> Result<()> {
         .route("/api/engines/install/status", get(api_install_status))
         .route("/api/engines/source", post(api_engine_source))
         .route("/api/engines/source/build", post(api_engine_build))
+        .route("/api/engines/native/update", post(api_engine_native_update))
+        .route("/api/engines/native/status", get(api_engine_native_status))
         .route("/api/engines/source/build/status", get(api_engine_build_status))
         .route("/api/engines/source/status", get(api_engine_source_status))
         .route("/api/engines/installed", get(api_installed))
