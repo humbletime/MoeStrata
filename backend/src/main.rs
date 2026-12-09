@@ -5084,6 +5084,30 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     if inst.url.is_empty() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "实例没有地址"}))).into_response();
     }
+    // 防止 agent 传入过大 max_tokens / 超长历史导致 CONTEXT_WINDOW_EXCEEDED
+    {
+        let ctx = if inst.ctx > 0 { inst.ctx as u64 } else { 32768 };
+        let mut est: u64 = 0;
+        if let Some(msgs) = body["messages"].as_array_mut() {
+            let est_msg = |m: &Value| -> u64 {
+                let c = m["content"].as_str().map(|x| x.chars().count() as u64).unwrap_or(0);
+                (c / 2).max(1) + 8
+            };
+            for m in msgs.iter() { est += est_msg(m); }
+            while est + 512 > ctx && msgs.len() > 1 {
+                let keep_system = msgs.first().map(|m| m["role"].as_str() == Some("system")).unwrap_or(false);
+                let idx = if keep_system { 1 } else { 0 };
+                if idx >= msgs.len() { break; }
+                est = est.saturating_sub(est_msg(&msgs[idx]));
+                msgs.remove(idx);
+            }
+        }
+        let room = ctx.saturating_sub(est).saturating_sub(256).max(1);
+        let cap = room.min(if inst.max_tokens > 0 { inst.max_tokens as u64 } else { 32768 });
+        let asked = body["max_tokens"].as_u64().unwrap_or(0);
+        let clamped = if asked == 0 { cap.min(2048) } else { asked.min(cap) };
+        body["max_tokens"] = json!(clamped);
+    }
     let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
     body["model"] = json!(served);
     if body.get("prompt_cache_key").is_none() {
