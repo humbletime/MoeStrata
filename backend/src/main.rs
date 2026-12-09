@@ -401,13 +401,15 @@ elif [ -f pyproject.toml ] || [ -f requirements.txt ] || [ -f setup.py ]; then
   else .venv/bin/pip install -r requirements.txt; fi
 elif [ -f forge.toml ]; then
   echo '== Forge 构建 =='
-  if ! command -v forge >/dev/null 2>&1 && [ ! -x "{base}/toolchain/march/bin/forge" ]; then
+  HAVE_FORGE=$(command -v forge || find '{base}/toolchain' -name forge -type f 2>/dev/null | head -1)
+  if [ -z "$HAVE_FORGE" ]; then
     echo '== 自动安装 March/forge（预编译包）=='
     TAG=$(curl -s https://github.com/march-language/march/releases.atom | grep -o 'Repository/[0-9]*/v[^<]*' | head -1 | sed 's#.*/##')
+    case '{base}' in */strata) TAG=v0.7.0 ;; esac
     ARCH=linux-x86_64
     [ "$(uname -m)" = "aarch64" ] && ARCH=linux-aarch64
     mkdir -p '{base}/toolchain'
-    curl -L --fail --retry 4 -o /tmp/march-forge.tar.gz "https://github.com/march-language/march/releases/download/$TAG/march-$TAG-$ARCH.tar.gz"
+    curl -L --fail --retry 8 --retry-all-errors --retry-delay 2 -o /tmp/march-forge.tar.gz "https://github.com/march-language/march/releases/download/$TAG/march-$TAG-$ARCH.tar.gz"
     tar -xzf /tmp/march-forge.tar.gz -C '{base}/toolchain'
   fi
   FORGE=$(command -v forge || find '{base}/toolchain' -name forge -type f 2>/dev/null | head -1)
