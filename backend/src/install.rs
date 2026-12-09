@@ -59,6 +59,10 @@ fn status_path(engine: &str) -> PathBuf {
     crate::paths::home().join("run").join(format!("install-{engine}.json"))
 }
 
+pub fn set_phase(engine: &str, phase: &str, pct: u32, say: &str) {
+    write_status(engine, phase, pct, say);
+}
+
 pub fn status(engine: &str) -> Value {
     fs::read_to_string(status_path(engine)).ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())

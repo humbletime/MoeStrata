@@ -4807,6 +4807,8 @@ function installWatch(id){
         html=`<div class="job" style="margin-top:8px"><div class="job-head">
           <span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载 · ${esc(id)}</span>
           <span>${esc(job.state)} · ${size}</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      } else if(st.phase==='stopping'){
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>${esc(st.say||'正在停止实例…')} · ${esc(id)}</span><span></span></div></div>`;
       } else if(job && job.state==='done' && st.phase!=='done'){
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载完成，准备解包 · ${esc(id)}</span><span></span></div></div>`;
       } else if(st.phase==='done'){
