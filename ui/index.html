@@ -4792,8 +4792,12 @@ function installWatch(id){
           <span>${esc(job.state)} · ${size}</span></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
       } else if(job && job.state==='done' && st.phase!=='done'){
         html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>下载完成，准备解包 · ${esc(id)}</span><span></span></div></div>`;
-      } else if(st.phase==='idle'){
-        html='';
+      } else if(st.phase==='done'){
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name">✓ 安装/更新完成 · ${esc(id)}</span><span>100%</span></div><div class="bar"><i style="width:100%"></i></div></div>`;
+      } else if(st.phase==='failed'){
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name" style="color:var(--err)">✕ 安装失败 · ${esc(id)}</span><span>${esc(st.say||'')}</span></div></div>`;
+      } else {
+        html=`<div class="job" style="margin-top:8px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>准备安装/更新 · ${esc(id)}</span><span>${esc(st.say||'排队中…')}</span></div></div>`;
       }
       el.innerHTML=html;
     }

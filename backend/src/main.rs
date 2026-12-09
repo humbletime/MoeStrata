@@ -404,6 +404,17 @@ async fn api_engine_source_status(Query(q): Query<HashMap<String, String>>) -> J
                 "build_hint": "多数引擎：cmake -B build && cmake --build build -j；Python 引擎：pip install -e ."}))
 }
 
+async fn restart_engine_instances(app: &Arc<App>, engine: &str) {
+    let list = app.instances.lock().await.clone();
+    for i in list {
+        if i.engine == engine && !i.url.is_empty() {
+            let _ = api_stop(State(app.clone()), AxPath(i.id.clone())).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = api_start(State(app.clone()), AxPath(i.id.clone())).await;
+        }
+    }
+}
+
 async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
     let engine = body["engine"].as_str().unwrap_or("").to_string();
     let name = body["name"].as_str().unwrap_or("").to_string();
@@ -429,7 +440,12 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
         if update {
             install::queued(&engine);
             let (e2, n2) = (engine.clone(), name.clone());
-            tokio::task::spawn_blocking(move || { install::install(&e2, &n2); });
+            let app3 = app.clone();
+            tokio::spawn(async move {
+                let ok = tokio::task::spawn_blocking(move || install::install(&e2, &n2))
+                    .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
+                if ok { restart_engine_instances(&app3, &engine).await; }
+            });
             return Json(json!({"ok": true, "cached": true, "installing": true,
                 "say": "安装包已存在，开始安装/更新"}));
         }
@@ -452,9 +468,10 @@ async fn api_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> J
                         let (e3, n3) = (engine2.clone(), name2.clone());
                         let ok = tokio::task::spawn_blocking(move || install::install(&e3, &n3))
                             .await.map(|r| r["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
+                        if ok { restart_engine_instances(&app2, &engine2).await; }
                         let mut m = app2.jobs.lock().await;
                         if let Some(j) = m.get_mut(&job2) {
-                            j.say = if ok { "下载并更新完成".to_string() }
+                            j.say = if ok { "下载并更新完成，使用该引擎的实例已重启".to_string() }
                                     else { "下载完成，更新失败，看安装状态".to_string() };
                         }
                         break;
