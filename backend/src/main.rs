@@ -346,6 +346,10 @@ async fn api_engines(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"ok": true, "engines": out}))
 }
 
+fn source_build_supported(id: &str) -> bool {
+    matches!(id, "llamacpp" | "ikllamacpp" | "llamampere" | "vllm" | "sglang" | "ikt" | "ninfer" | "tqllm")
+}
+
 async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
         return Json(json!({"ok": false, "say": "没有这个引擎"}));
@@ -365,7 +369,7 @@ async fn api_engine_assets(State(app): State<Arc<App>>, AxPath(id): AxPath<Strin
     let source_url = format!("https://github.com/{}/archive/refs/tags/{}.tar.gz", def.repo, tag);
     Json(json!({"ok": true, "tag": tag, "repo": def.repo, "count": assets.len(),
                 "os": by_os.keys().cloned().collect::<Vec<_>>(), "assets": assets,
-                "source_only": assets.is_empty(), "source_url": source_url,
+                "source_only": assets.is_empty(), "source_url": source_url, "build_supported": source_build_supported(&id),
                 "installed_file": installed_file}))
 }
 
@@ -374,6 +378,9 @@ async fn api_engine_build(Json(body): Json<Value>) -> Json<Value> {
     let Some(def) = ENGINES.iter().find(|e| e.id == id) else {
         return Json(json!({"ok": false, "say": "没有这个引擎"}));
     };
+    if !source_build_supported(&id) {
+        return Json(json!({"ok": false, "say": "该引擎暂未提供内置构建适配，请下载源码包手动编译"}));
+    }
     let base = install::engines_root().join(&id);
     let src = base.join("src");
     let log = base.join("build.log");
