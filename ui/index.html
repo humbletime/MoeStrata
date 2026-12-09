@@ -4795,7 +4795,7 @@ function installWatch(id){
     const el=document.querySelector('#eng_inst_'+CSS.escape(id));
     if(el){
       let html='';
-      const installing = st.phase && !['idle','done','failed'].includes(st.phase);
+      const installing = ['extracting','installing'].includes(st.phase);
       if(installing){
         const pct=st.pct||0;
         html=`<div class="job" style="margin-top:8px"><div class="job-head">
