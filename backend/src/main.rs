@@ -270,6 +270,15 @@ struct App {
     tune: Mutex<HashMap<String, Value>>,
 }
 
+fn gw_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::Client::builder()
+        .timeout(Duration::from_secs(1800))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .build().unwrap_or_else(|_| reqwest::Client::new()))
+}
+
 fn client() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap()
 }
@@ -5091,7 +5100,7 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     }
 
     let url = format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'));
-    let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
+    let cli = gw_client();
     let resp = match cli.post(&url).json(&body).send().await {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
@@ -5220,9 +5229,19 @@ struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: St
                  #[serde(default)] max_tokens: Option<u64> }
 
 async fn served_model(url: &str) -> Option<String> {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
-    let v: Value = c.get(format!("{}/v1/models", url.trim_end_matches('/'))).send().await.ok()?.json().await.ok()?;
-    v["data"][0]["id"].as_str().map(|s| s.to_string())
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    {
+        let c = cache.lock().await;
+        if let Some((m, t)) = c.get(url) {
+            if t.elapsed().as_secs() < 60 { return Some(m.clone()); }
+        }
+    }
+    let cli = gw_client();
+    let v: Value = cli.get(format!("{}/v1/models", url.trim_end_matches('/'))).timeout(Duration::from_secs(3)).send().await.ok()?.json().await.ok()?;
+    let m = v["data"][0]["id"].as_str().map(|s| s.to_string());
+    if let Some(ref m) = m { cache.lock().await.insert(url.to_string(), (m.clone(), std::time::Instant::now())); }
+    m
 }
 
 
