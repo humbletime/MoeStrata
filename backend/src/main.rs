@@ -2812,7 +2812,6 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     let mut done = 0usize;
     let mut fails = 0usize;
     let mut last_err = String::new();
-    const REPS: usize = 3;
     for (ci, (field, vals)) in groups.iter().enumerate() {
         let base = cur.clone();
         let mut field_best: Option<(f64, Instance)> = None;
@@ -2828,24 +2827,23 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = api_start(State(app.clone()), AxPath(id.clone())).await;
             let ready = wait_health(&url, 150).await;
+            let vi = vals.iter().position(|x| x == v).unwrap_or(0) + 1;
+            upd!(json!({"stage": 2 + (ci * 7 / total.max(1)) as u64, "stage_label": format!("候选实测 {}/{}", ci + 1, total),
+                "done": ci, "total": total,
+                "current": format!("候选 {}/{}：{} = {}，第 {}/{} 次实测", ci + 1, total, field, v, vi, vals.len()),
+                "sub": format!("{}/{}", vi, vals.len()), "best_tps": best_tps}));
+            log!(format!("=== 候选 {}/{}：{} = {}，第 {}/{} 次实测 ===", ci + 1, total, field, v, vi, vals.len()));
             let mut reps: Vec<f64> = vec![];
             let mut last = if ready { String::new() } else { "启动超时".to_string() };
-            for rep in 0..REPS {
-                upd!(json!({"stage": 2 + (ci * 7 / total.max(1)) as u64, "stage_label": format!("候选实测 {}/{}", ci + 1, total),
-                    "done": ci, "total": total,
-                    "current": format!("候选 {}/{}：{} = {}，第 {}/{} 次实测", ci + 1, total, field, v, rep + 1, REPS),
-                    "sub": format!("{}/{}", rep + 1, REPS), "best_tps": best_tps}));
-                log!(format!("=== 候选 {}/{}：{} = {}，第 {}/{} 次实测 ===", ci + 1, total, field, v, rep + 1, REPS));
-                let b = bench_decode(&url, 160).await;
-                let tps = b["decode_tps"].as_f64().unwrap_or(0.0);
-                if b["ok"].as_bool() == Some(true) && tps > 0.0 { reps.push(tps); }
-                else { last = b["say"].as_str().unwrap_or("实例没有返回内容").to_string(); }
-            }
+            let b = bench_decode(&url, 160).await;
+            let tps = b["decode_tps"].as_f64().unwrap_or(0.0);
+            if b["ok"].as_bool() == Some(true) && tps > 0.0 { reps.push(tps); }
+            else { last = b["say"].as_str().unwrap_or("实例没有返回内容").to_string(); }
             let vmax = reps.iter().cloned().fold(0.0f64, f64::max);
             let ok = !reps.is_empty();
             let bench = json!({"ok": ok, "decode_tps": vmax, "reps": reps, "say": last});
             history.push(json!({"stage":field,"value":v,"ready":ready,"bench":bench,"candidate":ci+1}));
-            log!(format!("    → {} 次实测，最好 {:.1} tok/s", reps.len(), vmax));
+            log!(format!("    → 本次 {:.1} tok/s", vmax));
             if ok {
                 fails = 0;
                 if vmax > field_best.as_ref().map(|(t, _)| *t).unwrap_or(0.0) { field_best = Some((vmax, trial.clone())); }
