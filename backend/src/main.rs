@@ -5405,6 +5405,24 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
             msgs.push(json!({"role":"tool", "tool_call_id": c["id"], "content": serde_json::to_string(&result).unwrap_or_default()}));
         }
     }
+    // 工具调用结束后模型没给正文：禁掉工具，强制它基于已拿到的结果总结一次
+    if content.trim().is_empty() && !events.is_empty() {
+        msgs.push(json!({"role":"user", "content":"请基于上面已经执行过的工具结果，直接用中文回答用户最初的问题；不要再调用任何工具，也不要只重复文件路径。"}));
+        let body = json!({"model": model, "messages": msgs, "max_tokens": 2048, "stream": false});
+        if let Ok(resp) = cli.post(format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'))).json(&body).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(t) = v.get("timings") {
+                        tot_pred_n += t["predicted_n"].as_u64().unwrap_or(0);
+                        tot_pred_ms += t["predicted_ms"].as_f64().unwrap_or(0.0);
+                    }
+                    if let Some(c) = v["choices"][0]["message"]["content"].as_str() {
+                        content.push_str(c);
+                    }
+                }
+            }
+        }
+    }
     // 合成 SSE：推理过程 + 工具痕迹 + 正文
     let mut out = String::new();
     if !reasoning.trim().is_empty() {
@@ -5414,7 +5432,7 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
         out.push_str(&format!("data: {}\n\n", json!({"moestrata_tool": {"name": ev["name"], "summary": ev["summary"], "file": ev["file"]}})));
     }
     if content.trim().is_empty() {
-        content = "（模型只调用了工具，没有给出正文）".to_string();
+        content = format!("模型执行了 {} 次工具调用，但没有生成总结正文。可以重试，或换用能总结工具结果的模型。", events.len());
     }
     let chars: Vec<char> = content.chars().collect();
     for chunk in chars.chunks(160) {
