@@ -5086,6 +5086,8 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     }
     let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
     body["model"] = json!(served);
+    body["timings_per_token"] = json!(true);
+    if body.get("stream_options").is_none() { body["stream_options"] = json!({"include_usage": true}); }
     if body.get("prompt_cache_key").is_none() {
         body["prompt_cache_key"] = json!(cache_key(&body, &headers));
     }
@@ -5102,7 +5104,72 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
         return (code, Json(json!({"error": text}))).into_response();
     }
 
-    stream_out(resp, 12).await
+    stream_out_speed(app.clone(), inst.id.clone(), resp, 12).await
+}
+
+async fn stream_out_speed(app: Arc<App>, iid: String, resp: reqwest::Response, keepalive_s: u64) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
+    let mut up = resp.bytes_stream();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(keepalive_s));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut saw = false;
+        let mut pending = String::new();
+        let mut dec_tps: Option<f64> = None;
+        let mut pre_tps: Option<f64> = None;
+        let t0 = std::time::Instant::now();
+        let mut chars = 0usize;
+        let mut first: Option<f64> = None;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if !saw {
+                        if tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await.is_err() { break; }
+                    }
+                }
+                chunk = up.next() => match chunk {
+                    Some(Ok(b)) => {
+                        if !saw && (b.windows(9).any(|w| w == b"\"content\"") || b.windows(12).any(|w| w == b"\"tool_calls\"")) { saw = true; }
+                        pending.push_str(&String::from_utf8_lossy(&b));
+                        while let Some(pos) = pending.find('\n') {
+                            let line: String = pending.drain(..=pos).collect();
+                            let line = line.trim();
+                            let Some(d) = line.strip_prefix("data:") else { continue };
+                            let d = d.trim(); if d.is_empty() || d == "[DONE]" { continue; }
+                            if let Ok(j) = serde_json::from_str::<Value>(d) {
+                                if let Some(t) = j.get("timings") {
+                                    if let Some(v) = t["predicted_per_second"].as_f64() { dec_tps = Some(v); }
+                                    if let Some(v) = t["prompt_per_second"].as_f64() { pre_tps = Some(v); }
+                                }
+                                let d0 = &j["choices"][0]["delta"];
+                                if let Some(c) = d0["content"].as_str().or_else(|| d0["reasoning_content"].as_str()) {
+                                    if first.is_none() { first = Some(t0.elapsed().as_secs_f64()); }
+                                    chars += c.chars().count();
+                                }
+                            }
+                        }
+                        if tx.send(Ok(b)).await.is_err() { break; }
+                    }
+                    Some(Err(e)) => { let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))).await; break; }
+                    None => break,
+                }
+            }
+        }
+        let total = t0.elapsed().as_secs_f64().max(0.01);
+        let dec = dec_tps.unwrap_or_else(|| chars as f64 / total);
+        let mut m = app.speed.lock().await;
+        let old = m.get(&iid).cloned().unwrap_or(json!({}));
+        m.insert(iid, json!({"dec": old["dec"].as_f64().unwrap_or(0.0),
+            "pre": old["pre"].as_f64().unwrap_or(0.0), "ts": unix_secs(),
+            "decode_tps": (dec*10.0).round()/10.0,
+            "prefill_tps": pre_tps.map(|v|(v*10.0).round()/10.0).unwrap_or(0.0),
+            "ttft": first, "ttft_ok": first.is_some(), "live": true}));
+    });
+    let body_stream = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder().status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body_stream).unwrap()
 }
 
 async fn stream_out(resp: reqwest::Response, keepalive_s: u64) -> Response {
@@ -5417,6 +5484,12 @@ async fn chat_advanced(app: &Arc<App>, inst: &Instance, model: &str, req: &ChatR
                 }
             }
         }
+    }
+    // 高级模式也把真实 timings 写进监控，避免监控只对普通对话生效
+    {
+        let dec = if tot_pred_ms > 0.0 { tot_pred_n as f64 / (tot_pred_ms / 1000.0) } else { 0.0 };
+        let pre = if tot_prompt_ms > 0.0 { tot_prompt_n as f64 / (tot_prompt_ms / 1000.0) } else { 0.0 };
+        record_speed(app, &inst.id, dec, pre, if ttft > 0.0 { Some(ttft) } else { None }).await;
     }
     // 合成 SSE：推理过程 + 工具痕迹 + 正文
     let mut out = String::new();
