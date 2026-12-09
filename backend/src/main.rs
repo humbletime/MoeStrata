@@ -2647,8 +2647,16 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
     upd!(json!({"stage": 10, "stage_label": "应用最优配置", "current": "应用最优配置并拉起实例…"}));
     log!("应用最优配置，等待实例就绪（最多 3 分钟）；不再做 AI 复测，最终值取候选实测最好成绩".to_string());
     let ready = wait_health(&url, 180).await;
-    if !ready { log!("实例 3 分钟内没有就绪；配置已写入，可稍后手动启动".to_string()); }
-    let final_tps = json!({"ok": ready, "decode_tps": best_tps, "skipped_final_bench": true});
+    if !ready { log!("实例 3 分钟内没有就绪；配置已写入，最终值沿用候选最好成绩".to_string()); }
+    // 引擎级最终实测（不经过 AI）：保存最优参数、重启后真实测一次
+    let final_tps = if ready {
+        log!("实例已就绪，进行最终引擎实测…".to_string());
+        let b = bench_best(&url, 160, 2).await;
+        if b["ok"].as_bool() == Some(true) && b["decode_tps"].as_f64().unwrap_or(0.0) > 0.0 { b }
+        else { log!("最终实测失败，沿用候选最好成绩".to_string()); json!({"ok": false, "decode_tps": best_tps, "fallback": true}) }
+    } else {
+        json!({"ok": false, "decode_tps": best_tps, "fallback": true})
+    };
     upd!(json!({"stage": 11, "stage_label": "生成报告", "current": "生成报告…"}));
     let ft = final_tps["decode_tps"].as_f64().unwrap_or(best_tps);
     let _ = std::fs::write(dir.join(format!("{id}-deep-{stamp}.json")),
