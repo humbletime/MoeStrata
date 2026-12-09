@@ -644,6 +644,26 @@ async fn api_dl_settings_set(Json(body): Json<Value>) -> Json<Value> {
     }
 }
 
+async fn api_dl_probe_stream(Json(body): Json<Value>) -> Response {
+    let url = body["url"].as_str().unwrap_or("").to_string();
+    if url.is_empty() { return (StatusCode::BAD_REQUEST, "缺 url").into_response(); }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
+    tokio::spawn(async move { assets::probe_stream(&url, tx).await; });
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        while let Some(v) = rx.recv().await {
+            let line = format!("{}\n", v);
+            if out_tx.send(Ok(bytes::Bytes::from(line))).await.is_err() { break; }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(ReceiverStream::new(out_rx)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn api_dl_probe(Json(body): Json<Value>) -> Json<Value> {
     let url = body["url"].as_str().unwrap_or("");
     if url.is_empty() {
@@ -5619,6 +5639,7 @@ async fn main() -> Result<()> {
         .route("/api/convert/status", get(api_convert_status))
         .route("/api/download/settings", get(api_dl_settings).post(api_dl_settings_set))
         .route("/api/download/probe", post(api_dl_probe))
+        .route("/api/download/probe/stream", post(api_dl_probe_stream))
         .route("/api/downloads", get(api_downloads))
         .route("/api/downloads/cancel", post(api_download_cancel))
         .route("/api/downloads/:id", axum::routing::delete(api_download_delete))

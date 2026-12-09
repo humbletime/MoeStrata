@@ -4728,20 +4728,45 @@ async function dlBind(){
   };
   $('#dl_probe').onclick=async()=>{
     const b=$('#dl_probe'); b.disabled=true; b.textContent='测速中…';
-    const list=ENG.filter(e=>e.installed);
-    const any=list[0];
-    const u=any? `/api/engines/${any.id}/assets`:null;
-    let url='https://github.com/ggml-org/llama.cpp/releases/download/b13043/llama-b13043-bin-macos-x64.tar.gz';
-    try{ const d=await j(u); const a=(d.assets||[]).find(x=>x.os==='linux'); if(a) url=a.url; }catch(e){}
-    const r=await j('/api/download/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
-    b.disabled=false; b.textContent='测速当前源';
-    const rows=r.results||[];
-    const best=rows.reduce((m,x)=>Math.max(m, x.mbps||0),0);
     openSheet(`<h3>镜像测速</h3><div class="sub">同一文件、每条源拉 2 MB；下载时会自动用最快的。</div>
-      <div class="plan" style="margin-top:10px"><div class="plan-k">当前网速</div>
-        <div class="plan-v"><b>${best? (best*1.048576).toFixed(2):'0'} MB/s</b> <span class="mut">（最快镜像）</span></div></div>
-      ${rows.map(x=>`<div class="kv"><b>${esc(x.label||'直连')}</b><span>${x.mbps? (x.mbps*1.048576).toFixed(2)+' MB/s':'不可用'}</span></div>`).join('')||'<div class="mut">没有测速结果</div>'}
-      <div style="margin-top:12px"><button class="btn" onclick="closeSheet()">关闭</button></div>`);
+      <div id="probe_body" style="margin-top:10px"><div class="job-head"><span class="job-name"><span class="spinner" style="display:inline-block;vertical-align:-2px;margin-right:6px"></span>准备测速…</span><span id="probe_elapsed">0s</span></div></div>
+      <div class="sheet-foot"><button class="btn" onclick="closeSheet()">关闭</button></div>`,560);
+    const body=document.querySelector('#probe_body'), el=document.querySelector('#probe_elapsed');
+    const t0=Date.now(); const iv=setInterval(()=>{ if(el) el.textContent=Math.round((Date.now()-t0)/1000)+'s'; },500);
+    const rows=[];
+    const paint=()=>{
+      if(!body) return;
+      rows.sort((a,b)=>(b.mbps||0)-(a.mbps||0));
+      const best=rows.length?rows[0].mbps:0;
+      body.innerHTML=`<div class="plan" style="margin-top:0"><div class="plan-k">当前最快</div>
+        <div class="plan-v"><b>${best?(best*1.048576).toFixed(2):'0'}</b> MB/s</div></div>
+        ${rows.map(x=>`<div class="kv"><b>${esc(x.label||x.mirror||'直连')}</b><span>${x.mbps? (x.mbps*1.048576).toFixed(2)+' MB/s':'不可用'}</span></div>`).join('')}`;
+    };
+    let url='https://github.com/ggml-org/llama.cpp/releases/download/b13043/llama-b13043-bin-macos-x64.tar.gz';
+    try{
+      const list=ENG.filter(e=>e.installed);
+      const any=list[0];
+      if(any){ const d=await j(`/api/engines/${any.id}/assets`); const a=(d.assets||[]).find(x=>x.os==='linux'); if(a) url=a.url; }
+    }catch(e){}
+    try{
+      const resp=await fetch('/api/download/probe/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+      if(!resp.ok || !resp.body) throw new Error('HTTP '+resp.status);
+      const rd=resp.body.getReader(), dec=new TextDecoder(); let buf='';
+      while(true){
+        const {value,done}=await rd.read(); if(done) break;
+        buf+=dec.decode(value,{stream:true});
+        let i;
+        while((i=buf.indexOf('\n'))>=0){
+          const line=buf.slice(0,i).trim(); buf=buf.slice(i+1);
+          if(!line) continue;
+          try{ const d=JSON.parse(line); if(d.done) break; rows.push(d); paint(); }catch(e){}
+        }
+      }
+    }catch(e){
+      if(body) body.innerHTML=`<div class="mut" style="color:var(--err)">测速失败：${esc(e.message)}</div>`;
+    }
+    clearInterval(iv);
+    b.disabled=false; b.textContent='测速当前源';
   };
 }
 

@@ -279,6 +279,26 @@ async fn probe_one(client: &reqwest::Client, mirror: &str, url: &str) -> f64 {
     (got as f64 / 1_048_576.0) / secs
 }
 
+pub async fn probe_stream(url: &str, tx: tokio::sync::mpsc::Sender<Value>) {
+    let cfg = load_cfg();
+    let mut tasks = vec![];
+    for m in cfg.mirrors.clone() {
+        let u = url.to_string();
+        tasks.push(tokio::spawn(async move {
+            let client = client_with(6);
+            let v = probe_one(&client, &m, &u).await;
+            (m, v)
+        }));
+    }
+    for t in tasks {
+        if let Ok((m, v)) = t.await {
+            let label = if m.is_empty() { "直连 GitHub".to_string() } else { m.clone() };
+            let _ = tx.send(json!({"mirror": m, "label": label, "mbps": v})).await;
+        }
+    }
+    let _ = tx.send(json!({"done": true})).await;
+}
+
 pub async fn probe(url: &str) -> Vec<Value> {
     let cfg = load_cfg();
     let client = client_with(8);
