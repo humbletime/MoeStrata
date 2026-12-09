@@ -5084,6 +5084,29 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     if inst.url.is_empty() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "实例没有地址"}))).into_response();
     }
+    // 保守接入：外部 agent 的 max_tokens/历史经常按 131k 申报，但引擎实际可用窗口更紧。
+    // 统一按 32k 安全窗口裁剪，并把单次输出限制在 4096，避免 CONTEXT_WINDOW_EXCEEDED。
+    {
+        let ctx = 24576u64;
+        let est_msg = |m: &Value| -> u64 {
+            let c = m["content"].as_str().map(|x| x.chars().count() as u64).unwrap_or(0);
+            (c / 2).max(1) + 8
+        };
+        let mut est: u64 = 0;
+        if let Some(msgs) = body["messages"].as_array_mut() {
+            for m in msgs.iter() { est += est_msg(m); }
+            while est + 2048 > ctx && msgs.len() > 1 {
+                let keep_system = msgs.first().map(|m| m["role"].as_str() == Some("system")).unwrap_or(false);
+                let idx = if keep_system { 1 } else { 0 };
+                if idx >= msgs.len() { break; }
+                est = est.saturating_sub(est_msg(&msgs[idx]));
+                msgs.remove(idx);
+            }
+        }
+        let room = ctx.saturating_sub(est).saturating_sub(256).max(1);
+        let asked = body["max_tokens"].as_u64().unwrap_or(4096);
+        body["max_tokens"] = json!(asked.min(room).min(4096).max(1));
+    }
     let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
     body["model"] = json!(served);
     if body.get("prompt_cache_key").is_none() {
@@ -5099,6 +5122,8 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        diag::record("gateway", &format!("{} max_tokens={} msgs={} err={}", code, body["max_tokens"],
+            body["messages"].as_array().map(|a| a.len()).unwrap_or(0), text.chars().take(400).collect::<String>()));
         return (code, Json(json!({"error": text}))).into_response();
     }
 
