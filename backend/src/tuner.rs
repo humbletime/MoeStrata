@@ -80,6 +80,16 @@ pub fn plan(p: &ModelProfile, h: &Hardware, engine: &str) -> Value {
     for v in ub { cands.push(json!({"field":"ubatch","value":v,"why":"预填批大小，越大预填越快但吃显存"})); }
     if p.basalt {
         for v in ["512","1024"] { cands.push(json!({"field":"batch","value":v,"why":"逻辑批大小；过大在低显存上会增加峰值"})); }
+        {
+            let quarter = (h.vram_gb * 0.25).round().max(1.0) as u64;
+            let half = (h.vram_gb * 0.5).round().max(1.0) as u64;
+            for v in [0u64, quarter, half] {
+                let vs = v.to_string();
+                if !cands.iter().any(|c| c["field"] == "resident" && c["value"] == vs) {
+                    cands.push(json!({"field":"resident","value":vs,"why":"常驻专家显存预算（GiB）；0 表示交给引擎自动"}));
+                }
+            }
+        }
     }
     let threads = [8u64, 12, 16].iter().map(|v| v.to_string()).filter(|v| v.parse::<u64>().unwrap_or(0) <= h.cores).collect::<Vec<_>>();
     for v in threads { cands.push(json!({"field":"threads","value":v,"why":"CPU 线程；MoE 解码主要吃 GPU，线程过多反而抢占"})); }

@@ -2195,7 +2195,7 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
     let user = format!(
         "请做深度调优前的盲点分析。规则引擎已给出的候选在上面的 rule_candidates 里。\n{}\
          \n要求：\n1) 指出规则候选没覆盖的盲点（显存/上下文/带宽/引擎特性/模型架构）；\n\
-         2) 给出最多 6 条可实测的额外候选，field 只能是 ubatch、batch、threads、kv、ncmoe 之一（ctx 是用户给定的硬约束，不要改），value 必须是具体值；\n\
+         2) 给出最多 6 条可实测的额外候选，field 只能是 ubatch、batch、threads、kv、ncmoe、resident 之一（ctx 是用户给定的硬约束，不要改），value 必须是具体值；\n\
          3) 如果网络检索有相关内容就引用，没有就明说；\n\
          4) 最终只输出一个 JSON 对象，不要解释文字，格式：\n\
          {{\"summary\":\"一句话结论\",\"blind_spots\":[{{\"issue\":\"...\",\"why\":\"...\"}}],\n\
@@ -2534,6 +2534,7 @@ fn apply_patch(i: &mut Instance, field: &str, val: &str) {
         "batch" => i.batch = val.parse().unwrap_or(i.batch),
         "threads" => i.threads = val.parse().unwrap_or(i.threads),
         "ncmoe" => i.ncmoe = val.parse().unwrap_or(i.ncmoe),
+        "resident" => i.resident_gib = val.parse().unwrap_or(i.resident_gib),
         "ctx" => i.ctx = val.parse().unwrap_or(i.ctx),
         "spec" => {
             // 清掉历史遗留的 flag 与所有裸数字，避免出现 "-t 8 1 2 3 --spec-draft-n-max 4"
@@ -2770,11 +2771,11 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
         by_field.entry(f).or_default().push(v);
     }
     let mut stages: Vec<(String, Vec<String>)> = vec![];
-    for (f, cap) in [("ubatch",2),("batch",2),("threads",2),("kv",2),("ncmoe",2)] {
+    for (f, cap) in [("ubatch",2),("batch",2),("threads",2),("kv",2),("ncmoe",2),("resident",2)] {
         if let Some(vals) = by_field.get(f) { let take: Vec<String> = vals.iter().take(cap).cloned().collect(); if !take.is_empty() { stages.push((f.to_string(), take)); } }
     }
     // AI 补充候选：只收可实测字段，和规则候选去重
-    let allowed = ["ubatch", "batch", "threads", "kv", "ncmoe"];
+    let allowed = ["ubatch", "batch", "threads", "kv", "ncmoe", "resident"];
     let mut trials: Vec<(String, String)> = vec![];
     for (f, vals) in stages { for v in vals { trials.push((f.clone(), v)); } }
     let mut ai_added = 0usize;
@@ -2940,7 +2941,7 @@ async fn run_deep_tune(app: Arc<App>, id: String, inst0: Instance, mem: bool, ai
             "accel": if best.engine == "basalt" { "nvfp4/cuda" } else { "cpu/cuda" }
         },
         "final_config": {
-            "ctx": best.ctx, "kv": best.kv, "ubatch": best.ubatch, "batch": best.batch,
+            "ctx": best.ctx, "kv": best.kv, "ubatch": best.ubatch, "batch": best.batch, "resident_gib": best.resident_gib,
             "threads": best.threads, "ncmoe": best.ncmoe, "thinking": best.thinking,
             "vision": best.vision, "memory_table": best.memory_table
         },
