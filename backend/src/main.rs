@@ -807,6 +807,78 @@ fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 fn now_ts() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 
+async fn api_convert_find_checkpoint(Json(body): Json<Value>) -> Json<Value> {
+    let base = body["base"].as_str().unwrap_or("");
+    let stem = std::path::Path::new(base).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let name = stem.replace("-nvfp4", "").replace("_nvfp4", "");
+    if name.is_empty() { return Json(json!({"ok": false, "say": "先填基础 .basalt 包"})); }
+    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+    let mut out: Vec<Value> = vec![];
+    for q in [format!("{name} nvfp4"), format!("{name} modelopt"), name.clone()] {
+        let url = format!("https://huggingface.co/api/models?search={}&limit=12&sort=downloads&direction=-1", urlencode_q(&q));
+        if let Ok(r) = cli.get(&url).header("User-Agent", "MoeStrata").send().await {
+            if let Ok(v) = r.json::<Value>().await {
+                if let Some(arr) = v.as_array() {
+                    for m in arr {
+                        let id = m["id"].as_str().unwrap_or("").to_string();
+                        if id.is_empty() { continue; }
+                        let low = id.to_lowercase();
+                        if low.contains("basalt") || !(low.contains("nvfp4") || low.contains("modelopt")) { continue; }
+                        if out.iter().any(|x| x["id"] == id) { continue; }
+                        out.push(json!({"id": id, "downloads": m["downloads"].as_u64().unwrap_or(0),
+                            "likes": m["likes"].as_u64().unwrap_or(0),
+                            "url": format!("https://huggingface.co/{id}")}));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b["downloads"].as_u64().unwrap_or(0).cmp(&a["downloads"].as_u64().unwrap_or(0)));
+    out.truncate(12);
+    Json(json!({"ok": true, "model": name, "items": out}))
+}
+
+fn urlencode_q(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-'|'_'|'.'|'~') { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+}
+
+async fn api_convert_checkpoint_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let repo = q.get("repo").cloned().unwrap_or_default();
+    if !repo.contains('/') { return Json(json!({"ok": false, "say": "缺 repo"})); }
+    let key = repo.replace('/', "_");
+    let st = std::fs::read_to_string(format!("/data/apps/moestrata/convert/ckpt-{key}.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"phase":"idle"}));
+    let tail = std::fs::read_to_string(format!("/data/apps/moestrata/convert/ckpt-{key}.log")).ok()
+        .map(|t| t.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    Json(json!({"ok": true, "status": st, "log_tail": tail}))
+}
+
+async fn api_convert_download_checkpoint(Json(body): Json<Value>) -> Json<Value> {
+    let repo = body["repo"].as_str().unwrap_or("").to_string();
+    if !repo.contains('/') || repo.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/'|'-'|'_'|'.'))) {
+        return Json(json!({"ok": false, "say": "仓库名不合法"}));
+    }
+    let dir = format!("/data/models/checkpoints/{}", repo.replace('/', "_"));
+    let _ = std::fs::create_dir_all("/data/models/checkpoints");
+    let log = format!("/data/apps/moestrata/convert/ckpt-{}.log", repo.replace('/', "_"));
+    let status = format!("/data/apps/moestrata/convert/ckpt-{}.json", repo.replace('/', "_"));
+    let _ = std::fs::write(&status, json!({"phase":"running","repo":repo,"dir":dir,"started":unix_secs()}).to_string());
+    let repo2 = repo.clone(); let dir2 = dir.clone(); let log2 = log.clone(); let st2 = status.clone();
+    tokio::spawn(async move {
+        let out = tokio::process::Command::new(std::env::var("HOME").map(|h| format!("{h}/.local/bin/hf")).unwrap_or_else(|_| "hf".into()))
+            .args(["download", &repo2, "--local-dir", &dir2])
+            .stdout(std::process::Stdio::from(std::fs::File::create(&log2).unwrap()))
+            .stderr(std::process::Stdio::from(std::fs::OpenOptions::new().append(true).open(&log2).unwrap()))
+            .status().await;
+        let ok = out.map(|s| s.success()).unwrap_or(false);
+        let _ = std::fs::write(&st2, json!({"phase": if ok {"done"} else {"failed"},
+            "say": if ok {"checkpoint 下载完成"} else {"下载失败，看日志"}, "dir": dir2,
+            "finished": unix_secs()}).to_string());
+    });
+    Json(json!({"ok": true, "dir": dir, "log": log, "status": status, "say": "已在后台下载 checkpoint"}))
+}
+
 async fn api_convert_suggest(Json(body): Json<Value>) -> Json<Value> {
     let tool = body["tool"].as_str().unwrap_or("");
     match convert::suggest_out(tool, &body) {
@@ -6026,6 +6098,9 @@ async fn main() -> Result<()> {
         .route("/api/storage/move", post(api_storage_move))
         .route("/api/convert/tools", get(api_convert_tools))
         .route("/api/convert/suggest", post(api_convert_suggest))
+        .route("/api/convert/checkpoint/find", post(api_convert_find_checkpoint))
+        .route("/api/convert/checkpoint/download", post(api_convert_download_checkpoint))
+        .route("/api/convert/checkpoint/status", get(api_convert_checkpoint_status))
         .route("/api/convert", post(api_convert))
         .route("/api/convert/status", get(api_convert_status))
         .route("/api/download/settings", get(api_dl_settings).post(api_dl_settings_set))

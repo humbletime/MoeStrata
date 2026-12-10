@@ -5087,6 +5087,50 @@ async function convertQuickPick(toolId, key, input){
   });
 }
 
+async function findConvertCheckpoint(toolId){
+  const base=document.querySelector(`#cv_${toolId}_base`);
+  if(!base||!base.value.trim()){ toast('先选基础 .basalt 包','warn'); return; }
+  const r=await j('/api/convert/checkpoint/find',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base:base.value.trim()})});
+  if(!r.ok){ toast(r.say||'搜索失败','err'); return; }
+  const items=r.items||[];
+  openSheet(`<h3>查找 NVFP4 checkpoint</h3>
+    <div class="sub">按基础模型名在 HuggingFace 搜索；checkpoint 必须与模型结构/词表匹配。</div>
+    <div style="max-height:50vh;overflow:auto;margin-top:10px">
+      ${items.length?items.map(x=>`<div class="ckpt-row" data-repo="${esc(x.id)}" style="padding:8px 10px;border-bottom:1px solid var(--line-soft);cursor:pointer">
+        <div style="font-size:12.5px;word-break:break-all">${esc(x.id)}</div>
+        <div class="mut" style="font-size:10px">↓ ${x.downloads||0} · ♥ ${x.likes||0} · 点击下载</div></div>`).join(''):'<div class="mut" style="padding:12px">没有搜到匹配的 NVFP4 checkpoint</div>'}
+    </div>
+    <div class="sheet-foot"><button class="btn" onclick="closeSheet()">关闭</button></div>`,720);
+  document.querySelectorAll('.ckpt-row').forEach(el=>el.onclick=()=>downloadConvertCheckpoint(toolId, el.dataset.repo));
+}
+
+async function downloadConvertCheckpoint(toolId, repo){
+  const r=await j('/api/convert/checkpoint/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({repo})});
+  if(!r.ok){ toast(r.say||'启动下载失败','err'); return; }
+  openSheet(`<h3>下载 checkpoint · ${esc(repo)}</h3>
+    <div class="sub">hf download 后台执行，完成后自动填入；大模型 checkpoint 可能几十 GB。</div>
+    <div class="dt-line" style="margin-top:10px"><span class="spinner"></span><b id="ck_cur">下载中…</b><span class="mut" id="ck_eta"></span></div>
+    <pre id="ck_log" style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:11px;margin-top:10px"></pre>
+    <div class="sheet-foot"><button class="btn" onclick="closeSheet()">后台运行，关闭</button></div>`,680);
+  const t0=Date.now(); let done=false;
+  const tick=async()=>{
+    if(done) return;
+    const st=await j('/api/convert/checkpoint/status?repo='+encodeURIComponent(repo)).catch(()=>null);
+    if(!st) return;
+    const cur=document.querySelector('#ck_cur'), eta=document.querySelector('#ck_eta'), log=document.querySelector('#ck_log');
+    if(eta) eta.textContent='已用 '+Math.round((Date.now()-t0)/1000)+'s';
+    if(cur) cur.textContent=st.status?.say||'下载中…';
+    if(log) log.textContent=st.log_tail||'';
+    if(st.status?.phase==='done'){
+      done=true; const inp=document.querySelector(`#cv_${toolId}_checkpoint`); if(inp&&st.status.dir){ inp.value=st.status.dir; inp.dispatchEvent(new Event('change',{bubbles:true})); }
+      toast('checkpoint 已下载并填入','ok'); closeSheet(); return;
+    }
+    if(st.status?.phase==='failed'){ done=true; toast('checkpoint 下载失败','err'); return; }
+    setTimeout(tick,2000);
+  };
+  setTimeout(tick,1000);
+}
+
 async function renderConvert(){
   $('#view').innerHTML = `<div class="page"><div class="page-head"><h1>格式转换</h1>
     <p class="lead">把开源社区的转换器内置进来：HF 权重 ⇄ GGUF ⇄ .basalt / .ninfer。转换在后台跑，日志实时看。</p></div>
@@ -5098,7 +5142,9 @@ async function renderConvert(){
     const label={src_dir:'源目录（HF 权重）',src_file:'源文件',src:'源（目录或 .gguf）',out_file:'输出文件',
                  outtype:'输出类型（bf16/q8_0）',qtype:'量化类型（Q4_K_M…）',mmproj:'mmproj（可空）',recipe:'recipe',
                  base:'基础 .basalt 包',checkpoint:'NVFP4 checkpoint 目录',out_file:'输出文件'}[k]||k;
-    return `<label class="pf"><span>${label}</span><input id="cv_${t.id}_${k}" placeholder="${k==='out_file'?'留空自动生成最终文件（目录+文件名）':''}"></label>`;
+    const inp=`<input id="cv_${t.id}_${k}" placeholder="${k==='out_file'?'留空自动生成最终文件（目录+文件名）':''}">`;
+    if(k==='checkpoint') return `<label class="pf"><span>${label}</span><div style="display:flex;gap:6px;align-items:center">${inp}<button class="btn xs" data-ckpt="${t.id}" title="搜索并下载匹配的 NVFP4 checkpoint">查找</button></div></label>`;
+    return `<label class="pf"><span>${label}</span>${inp}</label>`;
   }).join('');
   $('#cv_list').innerHTML = tools.map(t=>`<div class="card">
     <h3 style="display:flex;gap:8px;align-items:center">${esc(t.name)}
@@ -5113,6 +5159,7 @@ async function renderConvert(){
   tools.forEach(t=>t.inputs.forEach(k=>{ const el=document.querySelector(`#cv_${t.id}_${k}`); if(!el) return;
     el.title='双击选择最近下载/实例模型'; el.style.cursor='pointer';
     el.ondblclick=()=>convertQuickPick(t.id,k,el); }));
+  document.querySelectorAll('[data-ckpt]').forEach(b=>b.onclick=()=>findConvertCheckpoint(b.dataset.ckpt));
   tools.forEach(t=>{
     const out=document.querySelector(`#cv_${t.id}_out_file`); if(!out) return;
     const sync=async()=>{
