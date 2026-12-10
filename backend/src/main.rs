@@ -1175,6 +1175,59 @@ async fn api_cloud_test(Json(body): Json<Value>) -> Json<Value> {
 
 
 /// 按模型名猜能力：上下文 / 最大输出 / 输入类型 / 思考档
+async fn openrouter_profile(model: &str) -> Option<Value> {
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(Vec<Value>, std::time::Instant)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut list = {
+        let g = cache.lock().await;
+        match g.as_ref() {
+            Some((v, t)) if t.elapsed().as_secs() < 3600 => Some(v.clone()),
+            _ => None,
+        }
+    };
+    if list.is_none() {
+        let cli = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).build().ok()?;
+        let r = cli.get("https://openrouter.ai/api/v1/models").header("User-Agent", "MoeStrata").send().await.ok()?;
+        let v: Value = r.json().await.ok()?;
+        let arr = v["data"].as_array().cloned().unwrap_or_default();
+        *cache.lock().await = Some((arr.clone(), std::time::Instant::now()));
+        list = Some(arr);
+    }
+    let arr = list?;
+    let want = model.to_lowercase();
+    let norm = |s: &str| s.to_lowercase().replace('_', "-").replace(' ', "-");
+    let w = norm(&want);
+    let mut best: Option<(i32, Value)> = None;
+    for item in arr {
+        let id = item["id"].as_str().unwrap_or("").to_string();
+        let name = item["name"].as_str().unwrap_or("").to_string();
+        let ni = norm(&id); let nn = norm(&name);
+        let score = if ni == w { 100 }
+            else if ni.ends_with(&format!("/{w}")) || ni.ends_with(&w) { 90 }
+            else if nn == w { 80 }
+            else if ni.contains(&w) { 60 }
+            else if nn.contains(&w) { 50 }
+            else { 0 };
+        if score > 0 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) { best = Some((score, item)); }
+    }
+    let (_, it) = best?;
+    let ctx = it["context_length"].as_u64().unwrap_or(32768);
+    let max_tokens = it["top_provider"]["max_completion_tokens"].as_u64()
+        .or_else(|| it["max_completion_tokens"].as_u64()).unwrap_or(8192);
+    let mods: Vec<String> = it["architecture"]["input_modalities"].as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let modalities = if mods.iter().any(|x| x == "image") { "text_image" } else { "text" };
+    let params: Vec<String> = it["supported_parameters"].as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let reasoning = params.iter().any(|x| x.contains("reason") || x.contains("thinking"));
+    let efforts: Vec<&str> = if reasoning { vec!["low", "medium", "high"] } else { vec![] };
+    Some(json!({
+        "model": model, "ctx": ctx, "max_tokens": max_tokens, "modalities": modalities,
+        "reasoning": reasoning, "efforts": efforts, "effort": if reasoning { "medium" } else { "" },
+        "source": format!("OpenRouter 元数据（{}）", it["id"].as_str().unwrap_or("自动匹配"))
+    }))
+}
+
 fn guess_profile(model: &str) -> Value {
     let m = model.to_lowercase();
     let has = |k: &str| m.contains(k);
@@ -1223,7 +1276,11 @@ fn guess_profile(model: &str) -> Value {
 async fn api_cloud_guess(Json(body): Json<Value>) -> Json<Value> {
     let m = body["model"].as_str().unwrap_or("");
     if m.is_empty() { return Json(json!({"ok": false, "say": "先填模型名"})); }
-    Json(json!({"ok": true, "profile": guess_profile(m)}))
+    let profile = match openrouter_profile(m).await {
+        Some(p) => p,
+        None => guess_profile(m),
+    };
+    Json(json!({"ok": true, "profile": profile}))
 }
 
 /// 本地实例参数预设：按引擎/文件大小/显存估
