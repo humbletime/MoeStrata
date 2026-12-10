@@ -697,7 +697,7 @@ fn auto_instance_for(name: &str, path: &str) -> Option<Value> {
     Some(json!({
         "id": id, "name": stem, "engine": engine,
         "model_file": path, "port": 0, "gpu": "gpu0",
-        "kv": if engine == "llamacpp" { "int8" } else { "fp8" },
+        "kv": "int8",
         "ctx": 32768, "ncmoe": -1, "threads": 12,
         "note": "下载后自动登记，参数待确认"
     }))
@@ -3169,6 +3169,12 @@ fn unit_for(id: &str) -> Option<String> {
     best
 }
 
+async fn persist_instance_url(app: &Arc<App>, id: &str, url: &str) {
+    let mut list = app.instances.lock().await;
+    if let Some(x) = list.iter_mut().find(|x| x.id == id) { x.url = url.to_string(); }
+    let _ = save_instances(&list);
+}
+
 async fn api_start(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> Json<Value> {
     let list = app.instances.lock().await.clone();
     let Some(m) = list.into_iter().find(|x| x.id == id) else {
@@ -3195,6 +3201,7 @@ async fn api_start(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> J
             tokio::time::sleep(Duration::from_secs(2)).await;
             let h = health_of(&url).await;
             if h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                persist_instance_url(&app, &id, &url).await;
                 return Json(json!({"ok": true, "url": url, "unit": unit, "say": format!("已通过 systemd 拉起（{}）", unit)}));
             }
         }
@@ -3222,7 +3229,8 @@ async fn api_start(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> J
         else if g.contains("1") { Some("1".to_string()) }
         else if g.contains("0") { Some("0".to_string()) }
         else { None };
-    if let Some(v) = vis { cmd.env("CUDA_VISIBLE_DEVICES", v); }
+    // basalt 在 config 的 models[].gpu 里选卡；再设 CUDA_VISIBLE_DEVICES 会让编号错位（gpu1→越界）
+    if let Some(v) = vis { if m.engine != "basalt" { cmd.env("CUDA_VISIBLE_DEVICES", v); } }
     if bin.contains("llama-prism") {
         cmd.env("LD_LIBRARY_PATH", "/data/opt/cuda-13.1/usr/local/cuda-13.1/lib64:/data/opt/llama-prism");
     }
@@ -3257,6 +3265,7 @@ async fn api_start(State(app): State<Arc<App>>, AxPath(id): AxPath<String>) -> J
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let h = health_of(&url).await;
                 if h["status"] == "ok" || h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    persist_instance_url(&app, &id, &url).await;
                     return Json(json!({"ok": true, "pid": pid, "url": url, "cmdline": format!("{bin} {}", args.join(" "))}));
                 }
             }
