@@ -60,6 +60,32 @@ def find_checkpoint(name: str):
     return items[:5]
 
 
+def find_bf16(name):
+    seen = {}
+    for q in (name, name + " BF16"):
+        for m in hf_search(q):
+            rid = m.get("id", "")
+            low = rid.lower()
+            if not rid or any(x in low for x in ("gguf", "nvfp4", "awq", "gptq", "int4", "q4_", "q8_", "basalt")):
+                continue
+            sc = 0
+            if low.startswith("qwen/"): sc += 20
+            if low.startswith("nvidia/"): sc += 15
+            if m.get("downloads", 0) > 1000: sc += 10
+            seen[rid] = {"id": rid, "score": sc, "downloads": m.get("downloads", 0)}
+    return sorted(seen.values(), key=lambda x: (-x["score"], -x["downloads"]))[:5]
+
+
+def quantize(bf16, out):
+    dep = subprocess.run([sys.executable, "-c", "import llmcompressor"], capture_output=True)
+    if dep.returncode != 0:
+        print("缺少 llmcompressor；请先: pip install llmcompressor transformers accelerate", file=sys.stderr)
+        return 1
+    return run([sys.executable, os.path.join(os.path.dirname(__file__), "quantize_nvfp4.py"),
+                "--model", bf16, "--out", out],
+               log=f"/data/apps/moestrata/convert/quant-{os.path.basename(out)}.log")
+
+
 def run(cmd, log=None):
     print("+", " ".join(cmd), flush=True)
     if log:
@@ -87,7 +113,27 @@ def main():
     if not repo:
         items = find_checkpoint(name)
         if not items:
-            sys.exit("没有找到匹配的 NVFP4 checkpoint；需要该模型的 NVIDIA ModelOpt checkpoint。")
+            print("没有现成 NVFP4 checkpoint，回退到 BF16 原模型量化。")
+            bf = find_bf16(name)
+            if not bf:
+                sys.exit("既没有 NVFP4 checkpoint，也没有找到 BF16 原模型。")
+            print("BF16 候选:")
+            for it in bf: print(f"  {it['id']}  downloads={it['downloads']}")
+            bf_repo = bf[0]["id"]
+            bf_dir = os.path.join(CKPT_ROOT, "bf16_" + bf_repo.replace("/", "_"))
+            qdir = os.path.join(CKPT_ROOT, "quantized_" + name.replace(" ", "_"))
+            print(f"BF16: {bf_repo}\n  目录: {bf_dir}\n量化输出: {qdir}")
+            if a.dry_run:
+                return
+            os.makedirs(CKPT_ROOT, exist_ok=True)
+            if not os.path.isdir(bf_dir):
+                rc = run([HF, "download", bf_repo, "--local-dir", bf_dir])
+                if rc != 0: sys.exit("BF16 下载失败")
+            if not os.path.exists(os.path.join(qdir, "config.json")):
+                rc = quantize(bf_dir, qdir)
+                if rc != 0: sys.exit("NVFP4 量化失败")
+            repo = "local/" + name
+            ckpt = qdir
         repo = items[0]["id"]
         print("候选 checkpoint:")
         for it in items:
@@ -97,7 +143,8 @@ def main():
             if repo not in ("y", "yes"):
                 sys.exit("已取消")
             repo = items[0]["id"]
-    ckpt = os.path.join(CKPT_ROOT, repo.replace("/", "_"))
+    if not locals().get("ckpt"):
+        ckpt = os.path.join(CKPT_ROOT, repo.replace("/", "_"))
     out = a.out or os.path.join(OUT_ROOT, re.sub(r"\.basalt$", "", os.path.basename(a.base), flags=re.I) + "-nvfp4.basalt")
     print(f"checkpoint: {repo}\n  目录: {ckpt}\n输出: {out}")
     if a.dry_run:

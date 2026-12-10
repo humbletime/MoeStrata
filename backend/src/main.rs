@@ -807,6 +807,39 @@ fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 fn now_ts() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
 
+async fn api_nvfp4_auto(Json(body): Json<Value>) -> Json<Value> {
+    let base = body["base"].as_str().unwrap_or("").trim().to_string();
+    if !std::path::Path::new(&base).is_file() {
+        return Json(json!({"ok": false, "say": "基础 .basalt 包不存在"}));
+    }
+    let id = format!("nvfp4-auto-{}", now_ts() as u64);
+    let dir = moe_home().join("convert"); let _ = std::fs::create_dir_all(&dir);
+    let log = dir.join(format!("{id}.log")).to_string_lossy().to_string();
+    let script = "/data/apps/moestrata/scripts/nvfp4_auto.py";
+    if !std::path::Path::new(script).is_file() {
+        return Json(json!({"ok": false, "say": "缺少 scripts/nvfp4_auto.py，请先部署脚本"}));
+    }
+    let logf = std::fs::File::create(&log).ok();
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.args([script, "--base", &base, "--yes"])
+        .stdout(std::process::Stdio::from(logf.unwrap()))
+        .stderr(std::process::Stdio::from(std::fs::OpenOptions::new().append(true).open(&log).unwrap()));
+    match cmd.spawn() {
+        Ok(ch) => Json(json!({"ok": true, "id": id, "pid": ch.id(), "log": log, "say": "一键 NVFP4 已启动"})),
+        Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
+    }
+}
+
+async fn api_nvfp4_auto_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let id = q.get("id").cloned().unwrap_or_default();
+    let log = moe_home().join("convert").join(format!("{id}.log"));
+    let txt = std::fs::read_to_string(&log).unwrap_or_default();
+    let tail: String = txt.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    let done = txt.contains("输出:") || txt.contains("转换耗时");
+    let failed = txt.contains("失败") || txt.contains("Traceback") || txt.contains("没有找到") || txt.contains("缺少");
+    Json(json!({"ok": true, "done": done, "failed": failed, "tail": tail}))
+}
+
 async fn api_convert_find_checkpoint(Json(body): Json<Value>) -> Json<Value> {
     let base = body["base"].as_str().unwrap_or("");
     let stem = std::path::Path::new(base).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
@@ -6099,6 +6132,8 @@ async fn main() -> Result<()> {
         .route("/api/convert/tools", get(api_convert_tools))
         .route("/api/convert/suggest", post(api_convert_suggest))
         .route("/api/convert/checkpoint/find", post(api_convert_find_checkpoint))
+        .route("/api/nvfp4/auto", post(api_nvfp4_auto))
+        .route("/api/nvfp4/auto/status", get(api_nvfp4_auto_status))
         .route("/api/convert/checkpoint/download", post(api_convert_download_checkpoint))
         .route("/api/convert/checkpoint/status", get(api_convert_checkpoint_status))
         .route("/api/convert", post(api_convert))

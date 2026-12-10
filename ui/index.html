@@ -5131,6 +5131,36 @@ async function downloadConvertCheckpoint(toolId, repo){
   setTimeout(tick,1000);
 }
 
+async function autoNvfp4(toolId){
+  const base=document.querySelector(`#cv_${toolId}_base`);
+  if(!base||!base.value.trim()){ toast('先选基础 .basalt 包','warn'); return; }
+  openSheet(`<h3>一键 NVFP4 · 自动工作流</h3>
+    <div class="sub">先找匹配的 NVFP4 checkpoint；找不到才下载 BF16 原模型并量化。下载/转换可能几十 GB、耗时较长，可后台运行。</div>
+    <div class="card" style="margin:12px 0;padding:10px;background:var(--wx-soft)">${esc(base.value.trim())}</div>
+    <div class="sheet-foot"><button class="btn pri" id="nv_go">开始</button><button class="btn" onclick="closeSheet()">取消</button></div>`,640);
+  document.querySelector('#nv_go').onclick=async()=>{
+    const r=await j('/api/nvfp4/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base:base.value.trim()})});
+    if(!r.ok){ toast(r.say||'启动失败','err'); return; }
+    openSheet(`<h3>NVFP4 自动流程运行中</h3>
+      <div class="sub">查找 checkpoint → 下载 → 转换；日志实时刷新。可关闭窗口后台运行。</div>
+      <pre id="nv_log" style="max-height:46vh;overflow:auto;white-space:pre-wrap;font-size:11px;margin-top:10px"></pre>
+      <div class="sheet-foot"><button class="btn" onclick="closeSheet()">后台运行，关闭</button></div>`,680);
+    const tick=async()=>{
+      const st=await j('/api/nvfp4/auto/status?id='+encodeURIComponent(r.id)).catch(()=>null);
+      if(!st) return;
+      const pre=document.querySelector('#nv_log'); if(pre){ pre.textContent=st.tail||''; pre.scrollTop=pre.scrollHeight; }
+      if(st.done){
+        const m=(st.tail||'').match(/输出:\s*(\/.+\.basalt)/);
+        if(m){ const out=document.querySelector('#cv_basalt_nvfp4_out_file'); if(out){ out.value=m[1].trim(); out.dataset.auto=''; } }
+        toast('NVFP4 打包完成','ok'); return;
+      }
+      if(st.failed){ toast('NVFP4 流程失败，看日志','err'); return; }
+      setTimeout(tick,2000);
+    };
+    tick();
+  };
+}
+
 async function renderConvert(){
   $('#view').innerHTML = `<div class="page"><div class="page-head"><h1>格式转换</h1>
     <p class="lead">把开源社区的转换器内置进来：HF 权重 ⇄ GGUF ⇄ .basalt / .ninfer。转换在后台跑，日志实时看。</p></div>
@@ -5152,7 +5182,8 @@ async function renderConvert(){
       ${t.available?'<span class="tag ok">可用</span>':'<span class="tag no">缺工具</span>'}</h3>
     <div class="mut" style="margin:4px 0 10px">${esc(t.note)}</div>
     ${t.available?`<div class="pf-grid">${field(t)}</div>
-      <div style="margin-top:10px;display:flex;gap:8px"><button class="btn pri" data-run="${t.id}">开始转换</button>
+      <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn pri" data-run="${t.id}">开始转换</button>
+        ${t.id==='basalt_nvfp4'?'<button class="btn" data-auto="basalt_nvfp4" title="自动找 checkpoint；没有则下载 BF16 量化再打包">一键 NVFP4</button>':''}
         <span class="mut" id="cv_msg_${t.id}" style="align-self:center"></span></div>`
       :`<div class="mut">缺少：${esc(t.missing)}</div>`}</div>`).join('');
 
@@ -5160,6 +5191,7 @@ async function renderConvert(){
     el.title='双击选择最近下载/实例模型'; el.style.cursor='pointer';
     el.ondblclick=()=>convertQuickPick(t.id,k,el); }));
   document.querySelectorAll('[data-ckpt]').forEach(b=>b.onclick=()=>findConvertCheckpoint(b.dataset.ckpt));
+  document.querySelectorAll('[data-auto]').forEach(b=>b.onclick=()=>autoNvfp4(b.dataset.auto));
   tools.forEach(t=>{
     const out=document.querySelector(`#cv_${t.id}_out_file`); if(!out) return;
     const sync=async()=>{
