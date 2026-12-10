@@ -5237,7 +5237,31 @@ async fn stream_out(resp: reqwest::Response, keepalive_s: u64) -> Response {
 
 
 /// 把 MoeStrata 作为一个 DSH provider 写进 cordis.patch.yml（带备份，幂等）。
-async fn api_dsh_apply() -> Json<Value> {
+fn dsh_provider_value(insts: &[Instance]) -> serde_yaml::Value {
+    let mut models = serde_yaml::Sequence::new();
+    for i in insts.iter().filter(|x| !x.url.is_empty()) {
+        let mut m = serde_yaml::Mapping::new();
+        m.insert("id".into(), serde_yaml::Value::String(i.id.clone()));
+        m.insert("name".into(), serde_yaml::Value::String(format!("{} · MoeStrata", if i.name.is_empty() { &i.id } else { &i.name })));
+        m.insert("contextWindow".into(), serde_yaml::Value::Number((if i.ctx == 0 { 32768 } else { i.ctx } as u64).into()));
+        m.insert("maxTokens".into(), serde_yaml::Value::Number((if i.max_tokens == 0 { 4096 } else { i.max_tokens } as u64).into()));
+        if i.thinking {
+            let mut eff = serde_yaml::Mapping::new();
+            for e in ["low", "medium", "high", "xhigh"] { eff.insert(e.into(), e.into()); }
+            m.insert("reasoningEfforts".into(), serde_yaml::Value::Mapping(eff));
+        }
+        let modalities = if i.vision != "off" && !i.vision.is_empty() { vec!["text", "image"] } else { vec!["text"] };
+        m.insert("input".into(), serde_yaml::Value::Sequence(modalities.into_iter().map(|x| x.into()).collect()));
+        models.push(serde_yaml::Value::Mapping(m));
+    }
+    let mut prov = serde_yaml::Mapping::new();
+    prov.insert("baseURL".into(), "http://127.0.0.1:8788/v1".into());
+    prov.insert("apiKey".into(), "local-moestrata".into());
+    prov.insert("models".into(), serde_yaml::Value::Sequence(models));
+    serde_yaml::Value::Mapping(prov)
+}
+
+async fn api_dsh_apply(State(app): State<Arc<App>>) -> Json<Value> {
     let path = std::env::var("MOESTRATA_DSH_PATCH").unwrap_or_else(|_| {
         format!("{}/.dsh/profiles/desktop/cordis.patch.yml", std::env::var("HOME").unwrap_or_default())
     });
@@ -5250,12 +5274,13 @@ async fn api_dsh_apply() -> Json<Value> {
         Ok(v) => v,
         Err(e) => return Json(json!({"ok": false, "say": format!("YAML 解析失败：{e}")})),
     };
+    let insts = app.instances.lock().await.clone();
     // patch 是一个顶层数组：既有 id 定向条目，也有 {insert: [...]} 包一层
     let mut done = false;
-    fn visit(entries: &mut serde_yaml::Sequence) -> bool {
+    fn visit(entries: &mut serde_yaml::Sequence, insts: &[Instance]) -> bool {
         for e in entries.iter_mut() {
             if let Some(inner) = e.get_mut("insert").and_then(|v| v.as_sequence_mut()) {
-                if visit(inner) { return true; }
+                if visit(inner, insts) { return true; }
                 continue;
             }
             if e.get("id").and_then(|v| v.as_str()) != Some("llm-pi-ai") { continue; }
@@ -5263,26 +5288,15 @@ async fn api_dsh_apply() -> Json<Value> {
             let provs = cfg.entry(serde_yaml::Value::String("providers".into()))
                 .or_insert(serde_yaml::Value::Mapping(Default::default()));
             let Some(map) = provs.as_mapping_mut() else { continue };
-            let entry: serde_yaml::Value = serde_yaml::from_str(
-"baseURL: http://127.0.0.1:8788/v1
-apiKey: local-moestrata
-models:
-  - id: qwen38-nvfp4
-    name: Qwen3.8-Flash-Next NVFP4 · MoeStrata
-    contextWindow: 327680
-    maxTokens: 65536
-    reasoningEfforts: {low: low, medium: medium, high: high, xhigh: xhigh}
-    input: [text, image]
-").unwrap();
-            map.insert(serde_yaml::Value::String("moestrata".into()), entry);
+            map.insert(serde_yaml::Value::String("moestrata".into()), dsh_provider_value(insts));
             return true;
         }
         false
     }
     let mut doc2 = doc.clone();
-    if let Some(seq) = doc2.as_sequence_mut() { done = visit(seq); }
+    if let Some(seq) = doc2.as_sequence_mut() { done = visit(seq, &insts); }
     if !done {
-        if let Some(seq) = doc.get_mut("insert").and_then(|v| v.as_sequence_mut()) { done = visit(seq); }
+        if let Some(seq) = doc.get_mut("insert").and_then(|v| v.as_sequence_mut()) { done = visit(seq, &insts); }
     }
     if done { doc = doc2; }
     if !done { return Json(json!({"ok": false, "say": "没找到 llm-pi-ai 条目"})); }
@@ -5297,11 +5311,18 @@ models:
 
 /// 生成 DSH 可用的 provider 片段（复制进 cordis.patch.yml 即可）。
 
-async fn api_dsh_provider() -> Json<Value> {
-    let yml = format!(
-"- id: llm-pi-ai\n  config:\n    providers:\n      moestrata:\n        baseURL: http://127.0.0.1:8788/v1\n        apiKey: local-moestrata\n        models:\n          - id: qwen38-nvfp4\n            name: Qwen3.8-Flash-Next NVFP4 · MoeStrata\n            contextWindow: 327680\n            maxTokens: 65536\n            reasoningEfforts: {{low: low, medium: medium, high: high, xhigh: xhigh}}\n            input: [text, image]\n");
+async fn api_dsh_provider(State(app): State<Arc<App>>) -> Json<Value> {
+    let insts = app.instances.lock().await.clone();
+    let mut entry = serde_yaml::Mapping::new();
+    entry.insert("id".into(), "llm-pi-ai".into());
+    let mut cfg = serde_yaml::Mapping::new();
+    let mut provs = serde_yaml::Mapping::new();
+    provs.insert("moestrata".into(), dsh_provider_value(&insts));
+    cfg.insert("providers".into(), serde_yaml::Value::Mapping(provs));
+    entry.insert("config".into(), serde_yaml::Value::Mapping(cfg));
+    let yml = serde_yaml::to_string(&vec![serde_yaml::Value::Mapping(entry)]).unwrap_or_default();
     Json(json!({"ok": true, "yaml": yml,
-        "note": "把 providers 里这一段并进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 llm-pi-ai 条目，重启 DSH 生效"}))
+        "note": "把这一段并进 ~/.dsh/profiles/desktop/cordis.patch.yml 的 llm-pi-ai 条目，重启 DSH 生效；参数直接来自当前实例配置"}))
 }
 
 #[derive(Deserialize)]
