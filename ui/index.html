@@ -1381,6 +1381,8 @@ body.rail-mini .inst.on{background:var(--bg-hover)}
 
 .task-dot{position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 2px #1b1a1d}
 .tb-icon{position:relative}
+
+.effort-sel{height:26px;font-size:11px;background:var(--bg-input);border:1px solid var(--line);border-radius:6px;color:var(--tx-2);padding:0 4px;max-width:104px}
 </style></head><body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-12.2 7.6L4 20.5l1.4-4.3A8.5 8.5 0 1 1 20.5 11.5z"/></symbol>
@@ -1496,6 +1498,14 @@ body.rail-mini .inst.on{background:var(--bg-hover)}
               <button class="sess-stat" id="sessStatBtn" title="会话统计">0 轮 · —</button>
               <span class="hint">Enter 发送 · Shift + Enter 换行</span>
               <div class="box-actions">
+                <select id="effortSel" class="effort-sel" title="思考强度">
+                  <option value="auto">思考·自动</option>
+                  <option value="off">思考·关</option>
+                  <option value="low">思考·低</option>
+                  <option value="medium">思考·中</option>
+                  <option value="high">思考·高</option>
+                  <option value="xhigh">思考·极高</option>
+                </select>
                 <button class="btn xs" id="advPerm" title="高级权限：模型可只读访问 /data 与家目录，并查询 MoeStrata 状态">高级</button>
                 <button class="inst-chip" id="instChip" title="选择实例">
                   <span class="dot off" id="chipDot"></span><span id="instName">未选实例</span>
@@ -3709,7 +3719,7 @@ function wxApplySheetTheme(){
 }
 function teamSheet(id){
   const t=TEAMS.find(x=>x.id===id)||{name:'',members:[]};
-  TM_ID=id||null; TM_MEMBERS=(t.members||[]).map(m=>({source:m.source, roles:m.roles||(m.role?[m.role]:[]), name:m.name||'', avatar:m.avatar||'', multi:!!m.multi, mode:m.mode||'both', weight:(typeof m.weight==='number'?m.weight:50), tags:m.tags||[], leader:!!m.leader}));
+  TM_ID=id||null; TM_MEMBERS=(t.members||[]).map(m=>({source:m.source, roles:m.roles||(m.role?[m.role]:[]), name:m.name||'', avatar:m.avatar||'', multi:!!m.multi, mode:m.mode||'both', effort:m.effort||'auto', weight:(typeof m.weight==='number'?m.weight:50), tags:m.tags||[], leader:!!m.leader}));
   wxNormalizeWeights();
 
   openSheet(`<h3>AI 智能体团队</h3>
@@ -3760,6 +3770,14 @@ function teamSheet(id){
               <option value="think" ${m.mode==='think'?'selected':''}>偏思考</option>
               <option value="execute" ${m.mode==='execute'?'selected':''}>偏执行</option>
             </select>
+            <select data-effort="${i}" title="常驻思考强度" style="height:26px;font-size:11px">
+              <option value="auto" ${m.effort==='auto'?'selected':''}>思考·自动</option>
+              <option value="off" ${m.effort==='off'?'selected':''}>思考·关</option>
+              <option value="low" ${m.effort==='low'?'selected':''}>思考·低</option>
+              <option value="medium" ${m.effort==='medium'?'selected':''}>思考·中</option>
+              <option value="high" ${m.effort==='high'?'selected':''}>思考·高</option>
+              <option value="xhigh" ${m.effort==='xhigh'?'selected':''}>思考·极高</option>
+            </select>
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--wx-sub)">分工占比
               <input type="range" min="0" max="100" step="5" data-weight="${i}" value="${wt}" class="wx-range" style="width:96px;--p:${wt}%">
               <b data-share="${i}" title="点击直接输入百分比" style="color:var(--wx-text);font-variant-numeric:tabular-nums;cursor:pointer">${share}%</b></label>
@@ -3800,6 +3818,7 @@ function teamSheet(id){
     });
     box.querySelectorAll('[data-leader]').forEach(b=>b.onclick=()=>{ const i=+b.dataset.leader; TM_MEMBERS.forEach((x,j)=>x.leader=(j===i)?!TM_MEMBERS[i].leader:false); paint(); });
     box.querySelectorAll('[data-mode]').forEach(sel=>sel.onchange=()=>{ TM_MEMBERS[+sel.dataset.mode].mode=sel.value; });
+    box.querySelectorAll('[data-effort]').forEach(sel=>sel.onchange=()=>{ TM_MEMBERS[+sel.dataset.effort].effort=sel.value; });
     box.querySelectorAll('[data-weight]').forEach(el=>{
       el.oninput=()=>{
         const idx=+el.dataset.weight;
@@ -3822,7 +3841,7 @@ function teamSheet(id){
   document.querySelector('#tm_save').onclick=async()=>{
     const name=document.querySelector('#tm_name').value.trim(); if(!name){ toast('先起个名字','warn'); return; }
     const sharedFor=(m)=>(m.roles||[]).filter(r=>TM_MEMBERS.some(o=>o!==m && o.source && (o.roles||[]).includes(r)));
-    const members=TM_MEMBERS.filter(m=>m.source).map(m=>({source:m.source, roles:m.roles||[], name:m.name||'', avatar:m.avatar||'', mode:m.mode||'both', weight:(typeof m.weight==='number'?m.weight:50), tags:sharedFor(m), leader:!!m.leader}));
+    const members=TM_MEMBERS.filter(m=>m.source).map(m=>({source:m.source, roles:m.roles||[], name:m.name||'', avatar:m.avatar||'', mode:m.mode||'both', effort:m.effort||'auto', weight:(typeof m.weight==='number'?m.weight:50), tags:sharedFor(m), leader:!!m.leader}));
     if(!members.length){ toast('至少加一个成员','warn'); return; }
     const r=await j('/api/teams',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({team:{id:TM_ID||('t'+Date.now()),name,members}})});
@@ -5312,7 +5331,8 @@ async function send(){
     const r=await fetch(API+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({instance:CUR,messages:chat0,stream:true,advanced:ADVPERM,
         adv_perm:ADV_CFG.perm, adv_web:ADV_CFG.web, adv_reason:ADV_CFG.reason,
-        reasoning:ADV_CFG.reason, stream_options:{include_usage:true}})});
+        reasoning:ADV_CFG.reason, effort:(document.querySelector('#effortSel')||{}).value||'auto',
+        stream_options:{include_usage:true}})});
     if(!r.ok) throw new Error('HTTP '+r.status+' '+(await r.text()).slice(0,200));
     const rd=r.body.getReader(), dec=new TextDecoder(); let buf='';
     while(true){ const {value,done}=await rd.read();
@@ -6040,6 +6060,7 @@ $('#instChip').onclick=()=>pickInstance();
 let ADV_CFG={perm:'read',web:false,reason:false};
 try{ const raw=localStorage.getItem('moe.adv'); if(raw) ADV_CFG=Object.assign(ADV_CFG,JSON.parse(raw)); else if(localStorage.getItem('moe.advperm')==='1') ADV_CFG.perm='full'; }catch(e){}
 ADVPERM=ADV_CFG.perm!=='read';
+try{ const es=document.querySelector('#effortSel'); if(es){ es.value=localStorage.getItem('moe.effort')||'auto'; es.onchange=()=>localStorage.setItem('moe.effort',es.value); } }catch(e){}
 try{ if(localStorage.getItem('moe.advperm')==='1') ADVPERM=true; }catch(e){}
 if(window.moeWin && window.moeWin.onModelScopeCookie){
   window.moeWin.onModelScopeCookie(async ck=>{

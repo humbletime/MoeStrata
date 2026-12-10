@@ -4308,7 +4308,7 @@ fn strip_xml_tool_calls(text: &str) -> String {
 
 /// 团队成员带工作区工具的回合：自动执行 fs_write/fs_read 等，最多 4 轮，真正把文件写进工作区。
 async fn team_member_agent(app: &Arc<App>, ep: &(String, String, String), inst_id: &str, ws: &std::path::Path, system: &str, user: &str,
-    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, cid: &str, member: &str, nname: &str) -> Result<(String, u64), String> {
+    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, cid: &str, member: &str, nname: &str, effort: &str) -> Result<(String, u64), String> {
     let tools = agent_tools("workspace", false);
     let mut msgs = vec![
         json!({"role": "system", "content": system}),
@@ -4317,8 +4317,14 @@ async fn team_member_agent(app: &Arc<App>, ep: &(String, String, String), inst_i
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(900)).build().map_err(|e| e.to_string())?;
     let mut total: u64 = 0;
     for _ in 0..6 {
-        let body = json!({"model": ep.1, "messages": msgs, "tools": tools, "tool_choice": "auto",
+        let mut body = json!({"model": ep.1, "messages": msgs, "tools": tools, "tool_choice": "auto",
             "max_tokens": 4096, "stream": false});
+        if effort == "off" {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        } else if !effort.is_empty() && effort != "auto" {
+            body["chat_template_kwargs"] = json!({"enable_thinking": true});
+            body["reasoning_effort"] = json!(effort);
+        }
         let mut r = cli.post(&ep.0).json(&body);
         if !ep.2.is_empty() { r = r.header("Authorization", format!("Bearer {}", ep.2)); }
         let resp = r.send().await.map_err(|e| e.to_string())?;
@@ -4597,7 +4603,8 @@ async fn team_run(app: Arc<App>, team: Value, user: String, msgs: Vec<Value>, re
                 "model": name2, "member": wn,
                 "moestrata_team": {"phase": "member_start", "member": wn, "title": title}})).await;
             let iid = m["source"].as_str().and_then(|x| x.strip_prefix("local:")).unwrap_or("").to_string();
-            let (text, tok) = match team_member_agent(&app2, &ep, &iid, &wsb, &wsys, &prompt, &tx2, &cid2, wn, &name2).await {
+            let meff = m["effort"].as_str().unwrap_or("auto").to_string();
+            let (text, tok) = match team_member_agent(&app2, &ep, &iid, &wsb, &wsys, &prompt, &tx2, &cid2, wn, &name2, &meff).await {
                 Ok(v) => v,
                 Err(_) => {
                     let (t, k) = team_verifier_stream(&ep, &cid2, &name2, wn, &wsys, &prompt, true, &tx2).await?;
@@ -5083,7 +5090,7 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
         }
         let req = ChatReq { instance: wanted.clone(), model: wanted.clone(), messages: body["messages"].as_array().cloned().unwrap_or_default(),
             stream: body["stream"].as_bool().unwrap_or(false), advanced: false, adv_perm: String::new(), adv_web: false,
-            adv_reason: false, reasoning: false, max_tokens: body["max_tokens"].as_u64() };
+            adv_reason: false, reasoning: false, effort: String::new(), max_tokens: body["max_tokens"].as_u64() };
         return chat_team(app.clone(), team, &req, false).await;
     }
     let Some(inst) = pick_instance(&app, &wanted).await else {
@@ -5293,6 +5300,7 @@ struct ChatReq { #[serde(default)] instance: String, #[serde(default)] model: St
                  #[serde(default)] adv_web: bool,
                  #[serde(default)] adv_reason: bool,
                  #[serde(default)] reasoning: bool,
+                 #[serde(default)] effort: String,
                  #[serde(default)] max_tokens: Option<u64> }
 
 async fn served_model(url: &str) -> Option<String> {
@@ -5555,8 +5563,9 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
         let mt = req.max_tokens.unwrap_or_else(|| prof["max_tokens"].as_u64().unwrap_or(c.max_tokens as u64));
         let mut body = json!({"model": c.model, "messages": req.messages, "stream": true, "max_tokens": mt});
         if prof["reasoning"].as_bool().unwrap_or(false) {
-            let eff = prof["effort"].as_str().unwrap_or("medium");
-            body["reasoning_effort"] = json!(eff);
+            let mut eff = prof["effort"].as_str().unwrap_or("medium").to_string();
+            if !req.effort.is_empty() && req.effort != "auto" { eff = req.effort.clone(); }
+            if eff != "off" { body["reasoning_effort"] = json!(eff); }
         }
         let mut rb = cloud_client(&c).post(format!("{base}/chat/completions")).json(&body);
         for (k, v) in headers { rb = rb.header(k, v); }
@@ -5593,7 +5602,14 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
         "timings_per_token": true,
     });
     let mut body = body;
-    if req.reasoning || req.adv_reason {
+    let eff = if req.effort.is_empty() { "auto".to_string() } else { req.effort.clone() };
+    if eff == "off" {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        body["reasoning_effort"] = json!("low");
+    } else if eff != "auto" {
+        body["chat_template_kwargs"] = json!({"enable_thinking": true});
+        body["reasoning_effort"] = json!(eff);
+    } else if req.reasoning || req.adv_reason {
         body["chat_template_kwargs"] = json!({"enable_thinking": true});
         body["reasoning_effort"] = json!("high");
     }
