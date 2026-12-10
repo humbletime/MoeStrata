@@ -5160,7 +5160,7 @@ async function autoNvfp4(toolId){
       const lab=document.querySelector('#nv_stage'); if(lab&&stages.length) lab.textContent=stages[stages.length-1];
       const el=document.querySelector('#nv_elapsed'); if(el) el.textContent='已用 '+Math.round((Date.now()-t0)/1000)+'s';
       if(st.done){
-        const m=tail.match(/输出:\s*(\/.+\.basalt)/);
+        const m=tail.match(/(?:out=|输出:)\s*(\/.+?\.basalt)/);
         if(m){ const out=document.querySelector('#cv_basalt_nvfp4_out_file'); if(out){ out.value=m[1].trim(); out.dataset.auto=''; } }
         if(lab) lab.textContent='打包完成';
         toast('NVFP4 打包完成','ok'); return;

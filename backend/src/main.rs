@@ -835,8 +835,8 @@ async fn api_nvfp4_auto_status(Query(q): Query<HashMap<String, String>>) -> Json
     let log = moe_home().join("convert").join(format!("{id}.log"));
     let txt = std::fs::read_to_string(&log).unwrap_or_default();
     let tail: String = txt.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    let done = txt.contains("输出:") || txt.contains("转换耗时");
-    let failed = txt.contains("失败") || txt.contains("Traceback") || txt.contains("没有找到") || txt.contains("缺少");
+    let done = txt.contains("[done]") || (txt.contains("转换耗时") && !txt.contains("[failed]"));
+    let failed = txt.contains("[failed]") || txt.contains("Traceback") || txt.contains("没有找到") || txt.contains("缺少 llmcompressor");
     Json(json!({"ok": true, "done": done, "failed": failed, "tail": tail}))
 }
 

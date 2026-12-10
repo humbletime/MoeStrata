@@ -177,8 +177,11 @@ def main():
     stage("打包 .basalt（NVFP4）")
     t0 = time.time()
     rc = run(cmd, log=f"/data/apps/moestrata/convert/nvfp4-{int(time.time())}.log")
-    print(f"转换耗时 {time.time()-t0:.0f}s rc={rc}")
-    print(f"输出: {out}" if rc == 0 else "转换失败，查看日志")
+    print(f"转换耗时 {time.time()-t0:.0f}s rc={rc}", flush=True)
+    if rc == 0:
+        print(f"[done] out={out}", flush=True)
+    else:
+        print("[failed] 转换失败，查看日志", flush=True)
 
 
 if __name__ == "__main__":
