@@ -53,6 +53,11 @@ pub fn hardware() -> Hardware {
 }
 
 /// 策略：返回（可实测的候选列表, 说明, 需要的能力）
+fn resident_cap_gib(h: &Hardware) -> u64 {
+    let cap = if cfg!(target_os = "windows") { h.ram_gb * 0.5 } else { h.ram_gb / 1.5 };
+    cap.round().max(0.0) as u64
+}
+
 pub fn plan(p: &ModelProfile, h: &Hardware, engine: &str) -> Value {
     let fits = p.size_gb + 1.5 <= h.vram_gb;
     let partial = p.size_gb <= h.vram_gb * 1.25;
@@ -81,12 +86,16 @@ pub fn plan(p: &ModelProfile, h: &Hardware, engine: &str) -> Value {
     if p.basalt {
         for v in ["512","1024"] { cands.push(json!({"field":"batch","value":v,"why":"逻辑批大小；过大在低显存上会增加峰值"})); }
         {
-            let quarter = (h.vram_gb * 0.25).round().max(1.0) as u64;
-            let half = (h.vram_gb * 0.5).round().max(1.0) as u64;
-            for v in [0u64, quarter, half] {
+            let cap = resident_cap_gib(h);
+            let vals: Vec<u64> = if p.size_gb > h.vram_gb * 1.35 {
+                vec![0, cap / 2, cap]
+            } else {
+                vec![0, 4, 8]
+            };
+            for v in vals {
                 let vs = v.to_string();
                 if !cands.iter().any(|c| c["field"] == "resident" && c["value"] == vs) {
-                    cands.push(json!({"field":"resident","value":vs,"why":"常驻专家显存预算（GiB）；0 表示交给引擎自动"}));
+                    cands.push(json!({"field":"resident","value":vs,"why":"常驻专家显存/内存预算（GiB）；0 表示交给引擎自动"}));
                 }
             }
         }
@@ -160,12 +169,20 @@ pub fn recommend(p: &ModelProfile, h: &Hardware, engine_now: &str, prefs: &Value
 
     // 常驻专家：MoE 必开；装得下就放显存，装不下放内存
     let fits_all = p.size_gb + 1.5 <= h.vram_gb;
+    let cap = resident_cap_gib(h);
     let resident_gib = if p.moe {
-        if fits_all { 0 } else { ((h.free_ram_gb - 16.0).max(8.0)).min(64.0) as u64 }
+        if fits_all { 0 }
+        else if p.size_gb <= h.vram_gb * 1.35 {
+            ((4.0 + (p.size_gb - h.vram_gb).max(0.0).min(6.0) * 0.66).round() as u64).clamp(4, 8)
+        } else {
+            cap.min((p.size_gb - h.vram_gb).max(0.0) as u64)
+        }
     } else { 0 };
     let resident_note = if !p.moe { "稠密模型没有专家缓存，常驻专家无效".to_string() }
         else if fits_all { "MoE 权重可整卡装下，专家常驻显存（resident=0 交给引擎自动）".to_string() }
-        else { format!("MoE 超出显存：常驻专家 {} GiB 放内存，避免每 token 反复读盘", resident_gib) };
+        else if p.size_gb <= h.vram_gb * 1.35 { format!("权重与显存差距不大：常驻 {} GiB 专家在显存", resident_gib) }
+        else { format!("权重远超显存：常驻专家上限 {} GiB（{}），避免反复读盘", resident_gib,
+            if cfg!(target_os="windows") { "Windows = 总内存×50%" } else { "Linux = 总内存/1.5" }) };
 
     let kv = if ctx_pref >= 131072 || !fits_all { "int8" } else if speed_first { "q8_0" } else { "int8" };
     let ctx = if fits_all { ctx_pref } else { ctx_pref.min(32768) };
