@@ -15,6 +15,9 @@ CONVERT = "/data/apps/basalt/tools/convert/convert.py"
 CKPT_ROOT = "/data/models/checkpoints"
 OUT_ROOT = "/data/models-moestrata/downloads/models"
 
+def stage(msg):
+    print(f"[stage] {msg}", flush=True)
+
 
 def model_name(base: str) -> str:
     stem = os.path.splitext(os.path.basename(base))[0]
@@ -56,6 +59,7 @@ def find_checkpoint(name: str):
             sc = score(rid)
             if sc >= 0 and rid not in seen:
                 seen[rid] = {"id": rid, "score": sc, "downloads": m.get("downloads", 0)}
+        if len(seen) >= 3: break
     items = sorted(seen.values(), key=lambda x: (-x["score"], -x["downloads"]))
     return items[:5]
 
@@ -108,12 +112,14 @@ def main():
     if not os.path.isfile(a.base):
         sys.exit(f"基础包不存在: {a.base}")
     name = model_name(a.base)
-    print(f"模型名: {name}")
+    stage("查找匹配的 NVFP4 checkpoint")
+    print(f"模型名: {name}", flush=True)
     repo = a.repo
     if not repo:
         items = find_checkpoint(name)
         if not items:
-            print("没有现成 NVFP4 checkpoint，回退到 BF16 原模型量化。")
+            stage("没有 NVFP4 checkpoint，回退 BF16 量化")
+            print("没有现成 NVFP4 checkpoint，回退到 BF16 原模型量化。", flush=True)
             bf = find_bf16(name)
             if not bf:
                 sys.exit("既没有 NVFP4 checkpoint，也没有找到 BF16 原模型。")
@@ -127,15 +133,17 @@ def main():
                 return
             os.makedirs(CKPT_ROOT, exist_ok=True)
             if not os.path.isdir(bf_dir):
+                stage("下载 BF16 原模型")
                 rc = run([HF, "download", bf_repo, "--local-dir", bf_dir])
                 if rc != 0: sys.exit("BF16 下载失败")
             if not os.path.exists(os.path.join(qdir, "config.json")):
+                stage("NVFP4 量化 BF16 → checkpoint")
                 rc = quantize(bf_dir, qdir)
                 if rc != 0: sys.exit("NVFP4 量化失败")
             repo = "local/" + name
             ckpt = qdir
         repo = items[0]["id"]
-        print("候选 checkpoint:")
+        print("候选 checkpoint:", flush=True)
         for it in items:
             print(f"  {it['id']}  score={it['score']} downloads={it['downloads']}")
         if not a.yes and not a.dry_run:
@@ -151,6 +159,7 @@ def main():
         return
     os.makedirs(CKPT_ROOT, exist_ok=True)
     if not os.path.isdir(ckpt) or not os.path.exists(os.path.join(ckpt, "config.json")):
+        stage("下载 NVFP4 checkpoint")
         t0 = time.time()
         rc = run([HF, "download", repo, "--local-dir", ckpt], log=f"/data/apps/moestrata/convert/ckpt-{repo.replace('/','_')}.log")
         print(f"下载耗时 {time.time()-t0:.0f}s rc={rc}")
@@ -165,6 +174,7 @@ def main():
     cmd += ["--out", out, "--name", name + " NVFP4"]
     if not a.yes:
         input("按 Enter 开始转换…")
+    stage("打包 .basalt（NVFP4）")
     t0 = time.time()
     rc = run(cmd, log=f"/data/apps/moestrata/convert/nvfp4-{int(time.time())}.log")
     print(f"转换耗时 {time.time()-t0:.0f}s rc={rc}")

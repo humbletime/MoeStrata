@@ -1383,6 +1383,10 @@ body.rail-mini .inst.on{background:var(--bg-hover)}
 .tb-icon{position:relative}
 
 .effort-sel{height:26px;font-size:11px;background:var(--bg-input);border:1px solid var(--line);border-radius:6px;color:var(--tx-2);padding:0 4px;max-width:104px}
+
+.nv-bar{height:4px;background:var(--line-soft);border-radius:2px;overflow:hidden;margin:10px 0}
+.nv-bar i{display:block;height:100%;width:35%;background:var(--pri,#6b8afd);border-radius:2px;animation:nvslide 1.1s ease-in-out infinite}
+@keyframes nvslide{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
 </style></head><body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-12.2 7.6L4 20.5l1.4-4.3A8.5 8.5 0 1 1 20.5 11.5z"/></symbol>
@@ -5142,20 +5146,27 @@ async function autoNvfp4(toolId){
     const r=await j('/api/nvfp4/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base:base.value.trim()})});
     if(!r.ok){ toast(r.say||'启动失败','err'); return; }
     openSheet(`<h3>NVFP4 自动流程运行中</h3>
-      <div class="sub">查找 checkpoint → 下载 → 转换；日志实时刷新。可关闭窗口后台运行。</div>
-      <pre id="nv_log" style="max-height:46vh;overflow:auto;white-space:pre-wrap;font-size:11px;margin-top:10px"></pre>
+      <div class="dt-line" style="margin-top:6px"><span class="spinner"></span><b id="nv_stage">正在启动…</b><span class="mut" id="nv_elapsed"></span></div>
+      <div class="nv-bar"><i></i></div>
+      <pre id="nv_log" style="max-height:42vh;overflow:auto;white-space:pre-wrap;font-size:11px;margin-top:8px"></pre>
       <div class="sheet-foot"><button class="btn" onclick="closeSheet()">后台运行，关闭</button></div>`,680);
+    const t0=Date.now();
     const tick=async()=>{
       const st=await j('/api/nvfp4/auto/status?id='+encodeURIComponent(r.id)).catch(()=>null);
       if(!st) return;
-      const pre=document.querySelector('#nv_log'); if(pre){ pre.textContent=st.tail||''; pre.scrollTop=pre.scrollHeight; }
+      const tail=st.tail||'';
+      const pre=document.querySelector('#nv_log'); if(pre){ pre.textContent=tail; pre.scrollTop=pre.scrollHeight; }
+      const stages=[...tail.matchAll(/\[stage\]\s*(.+)/g)].map(x=>x[1].trim());
+      const lab=document.querySelector('#nv_stage'); if(lab&&stages.length) lab.textContent=stages[stages.length-1];
+      const el=document.querySelector('#nv_elapsed'); if(el) el.textContent='已用 '+Math.round((Date.now()-t0)/1000)+'s';
       if(st.done){
-        const m=(st.tail||'').match(/输出:\s*(\/.+\.basalt)/);
+        const m=tail.match(/输出:\s*(\/.+\.basalt)/);
         if(m){ const out=document.querySelector('#cv_basalt_nvfp4_out_file'); if(out){ out.value=m[1].trim(); out.dataset.auto=''; } }
+        if(lab) lab.textContent='打包完成';
         toast('NVFP4 打包完成','ok'); return;
       }
-      if(st.failed){ toast('NVFP4 流程失败，看日志','err'); return; }
-      setTimeout(tick,2000);
+      if(st.failed){ if(lab) lab.textContent='流程失败，看日志'; toast('NVFP4 流程失败，看日志','err'); return; }
+      setTimeout(tick,1000);
     };
     tick();
   };
@@ -5173,7 +5184,7 @@ async function renderConvert(){
                  outtype:'输出类型（bf16/q8_0）',qtype:'量化类型（Q4_K_M…）',mmproj:'mmproj（可空）',recipe:'recipe',
                  base:'基础 .basalt 包',checkpoint:'NVFP4 checkpoint 目录',out_file:'输出文件'}[k]||k;
     const inp=`<input id="cv_${t.id}_${k}" placeholder="${k==='out_file'?'留空自动生成最终文件（目录+文件名）':''}">`;
-    if(k==='checkpoint') return `<label class="pf"><span>${label}</span><div style="display:flex;gap:6px;align-items:center">${inp}<button class="btn xs" data-ckpt="${t.id}" title="搜索并下载匹配的 NVFP4 checkpoint">查找</button></div></label>`;
+    if(k==='checkpoint') return `<label class="pf"><span>${label}</span><div style="display:flex;gap:6px;align-items:center">${inp}<button class="btn xs" data-ckpt="${t.id}" title="搜索并下载匹配的 NVFP4 checkpoint">查找</button>${t.id==='basalt_nvfp4'?`<button class="btn xs" data-auto="${t.id}" title="自动查找/下载/量化并打包">一键</button>`:''}</div></label>`;
     return `<label class="pf"><span>${label}</span>${inp}</label>`;
   }).join('');
   $('#cv_list').innerHTML = tools.map(t=>`<div class="card">
@@ -5183,7 +5194,6 @@ async function renderConvert(){
     <div class="mut" style="margin:4px 0 10px">${esc(t.note)}</div>
     ${t.available?`<div class="pf-grid">${field(t)}</div>
       <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn pri" data-run="${t.id}">开始转换</button>
-        ${t.id==='basalt_nvfp4'?'<button class="btn" data-auto="basalt_nvfp4" title="自动找 checkpoint；没有则下载 BF16 量化再打包">一键 NVFP4</button>':''}
         <span class="mut" id="cv_msg_${t.id}" style="align-self:center"></span></div>`
       :`<div class="mut">缺少：${esc(t.missing)}</div>`}</div>`).join('');
 
