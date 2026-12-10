@@ -5145,6 +5145,7 @@ async function autoNvfp4(toolId){
   document.querySelector('#nv_go').onclick=async()=>{
     const r=await j('/api/nvfp4/auto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base:base.value.trim()})});
     if(!r.ok){ toast(r.say||'启动失败','err'); return; }
+    closeSheet(); // 先关掉确认层，避免“后台关闭”只退回确认层
     openSheet(`<h3>NVFP4 自动流程运行中</h3>
       <div class="dt-line" style="margin-top:6px"><span class="spinner"></span><b id="nv_stage">正在启动…</b><span class="mut" id="nv_elapsed"></span></div>
       <div class="nv-bar"><i></i></div>
@@ -5815,16 +5816,37 @@ async function showRunningTask(){
     <div class="dt-line" style="margin-top:10px"><span style="display:inline-flex;align-items:center;gap:8px;min-width:0"><span class="spinner" id="rt_spin"></span><b id="rt_cur" style="font-weight:600">等待状态…</b></span><span class="mut" id="rt_eta"></span></div>
     <div class="sc-bar" style="height:6px;margin-top:6px"><b id="rt_bar" style="width:0%"></b></div>
     <div class="mut" id="rt_cnt" style="margin-top:6px;font-size:11px"></div>
-    <div id="rt_log" class="adv-log" style="max-height:240px;overflow:auto;margin-top:10px;font-size:11.5px"></div>
+    <div class="mut" style="margin-top:8px;font-size:11px">AI 分析 / 工具过程</div>
+    <div id="rt_ai" class="adv-log" style="max-height:150px;overflow:auto;margin-top:4px;font-size:11px"></div>
+    <div id="rt_log" class="adv-log" style="max-height:240px;overflow:auto;margin-top:8px;font-size:11.5px"></div>
     <div class="sheet-foot"><button class="btn" onclick="closeSheet()">后台运行，关闭</button></div>`,620);
-  let seen=0, done=false;
+  let seen=0, seenAI=0, thinkAcc='', thinkEl=null, done=false;
   const tick=async()=>{
     if(done) return;
     const st=await j('/api/instances/'+encodeURIComponent(id)+'/tune_status').catch(()=>null);
     const sec=Math.round((Date.now()-t0)/1000);
     const eta=document.querySelector('#rt_eta'); if(eta) eta.textContent='已用 '+sec+' s';
+    const ai=st&&Array.isArray(st.ai_log)?st.ai_log:[];
+    if(ai.length>seenAI){
+      const ab=document.querySelector('#rt_ai');
+      if(ab){
+        if(seenAI===0) ab.innerHTML='';
+        ai.slice(seenAI).forEach(e=>{
+          if(e.type==='delta'){ thinkAcc=(thinkAcc+(e.text||'')).slice(-12000); }
+          else if(e.type==='result'){ ab.insertAdjacentHTML('beforeend',`<div style="color:var(--ok)">✓ ${esc(e.summary||'分析完成')}</div>`); }
+          else if(e.type==='error'){ ab.insertAdjacentHTML('beforeend',`<div style="color:var(--err)">✕ ${esc(e.msg||'')}</div>`); }
+          else if(e.msg){ ab.insertAdjacentHTML('beforeend',`<div class="mut">${esc(e.msg)}</div>`); }
+        });
+        if(thinkAcc){
+          if(!thinkEl){ thinkEl=document.createElement('div'); thinkEl.className='mut'; thinkEl.style.cssText='white-space:pre-wrap;border-top:1px dashed var(--line-soft);margin-top:4px;padding-top:4px'; ab.appendChild(thinkEl); }
+          thinkEl.textContent=thinkAcc.slice(-2000);
+        }
+        ab.scrollTop=ab.scrollHeight;
+      }
+      seenAI=ai.length;
+    }
     if(st && st.phase){
-      const cur=document.querySelector('#rt_cur'); if(cur) cur.textContent=st.current||st.stage_label||'运行中…';
+      const cur=document.querySelector('#rt_cur'); if(cur) cur.textContent=st.current||st.stage_label||(st.ai_phase==='running'?'AI 分析中…':'运行中…');
       if(st.total){ const bar=document.querySelector('#rt_bar'); if(bar) bar.style.width=Math.round((st.done||0)*100/st.total)+'%';
         const cnt=document.querySelector('#rt_cnt'); if(cnt) cnt.textContent=`${st.done||0} / ${st.total} · 当前最快 ${(st.best_tps||st.baseline_tps||0).toFixed(1)} tok/s`; }
       const log=document.querySelector('#rt_log'), logs=st.log||[];

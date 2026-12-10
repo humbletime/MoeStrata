@@ -2222,6 +2222,25 @@ async fn web_search_bing(q: &str, n: usize) -> Vec<Value> {
     out
 }
 
+async fn ai_emit_p(app: &Arc<App>, id: &str, tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>, v: Value) {
+    {
+        let mut m = app.tune.lock().await;
+        let mut base = m.get(id).cloned().unwrap_or(json!({"phase":"running","log":[]}));
+        if let Some(arr) = base["ai_log"].as_array_mut() {
+            arr.push(v.clone());
+            let n = arr.len();
+            if n > 400 { arr.drain(0..n-400); }
+        } else {
+            base["ai_log"] = json!([v]);
+        }
+        base["ai_phase"] = json!(match v["type"].as_str().unwrap_or("") {
+            "result" => "done", "error" => "failed", _ => "running"
+        });
+        m.insert(id.to_string(), base);
+    }
+    ai_emit(tx, v).await;
+}
+
 async fn ai_emit(tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>, v: Value) {
     let _ = tx.send(Ok(bytes::Bytes::from(format!("{}\n", v)))).await;
 }
@@ -2245,11 +2264,11 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
     let effort = body["effort"].as_str().unwrap_or("high").to_string();
     let web = body["web"].as_bool().unwrap_or(true);
 
-    ai_emit(&tx, json!({"type":"step","msg":"读取引擎运行规则与实例参数…"})).await;
+    ai_emit_p(&app, &id, &tx, json!({"type":"step","msg":"读取引擎运行规则与实例参数…"})).await;
     let inst = {
         let list = app.instances.lock().await;
         match list.iter().find(|x| x.id == id).cloned() {
-            Some(x) => x, None => { ai_emit(&tx, json!({"type":"error","msg":"没有这个实例"})).await; return; }
+            Some(x) => x, None => { ai_emit_p(&app, &id, &tx, json!({"type":"error","msg":"没有这个实例"})).await; return; }
         }
     };
     let facts = system::report();
@@ -2282,14 +2301,14 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
             format!("{} {} 显存 kv ubatch 调优", inst.engine, short),
         ];
         for q in qs {
-            ai_emit(&tx, json!({"type":"search","msg":format!("网络检索：{}", q)})).await;
+            ai_emit_p(&app, &id, &tx, json!({"type":"search","msg":format!("网络检索：{}", q)})).await;
             let hits = web_search_bing(&q, 3).await;
             if hits.is_empty() {
-                ai_emit(&tx, json!({"type":"tool","msg":"  没有拿到结果（可能被搜索源限流）"})).await;
+                ai_emit_p(&app, &id, &tx, json!({"type":"tool","msg":"  没有拿到结果（可能被搜索源限流）"})).await;
                 continue;
             }
             for h in &hits {
-                ai_emit(&tx, json!({"type":"tool","msg":format!("  · {}", h["title"].as_str().unwrap_or(""))})).await;
+                ai_emit_p(&app, &id, &tx, json!({"type":"tool","msg":format!("  · {}", h["title"].as_str().unwrap_or(""))})).await;
             }
             evidence.push_str(&format!("\n### 搜索：{}\n", q));
             for h in hits {
@@ -2302,9 +2321,9 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
 
     let (url, model, key) = match resolve_ai_model(&app, &target, &cloud).await {
         Ok(v) => v,
-        Err(e) => { ai_emit(&tx, json!({"type":"error","msg":e})).await; return; }
+        Err(e) => { ai_emit_p(&app, &id, &tx, json!({"type":"error","msg":e})).await; return; }
     };
-    ai_emit(&tx, json!({"type":"step","msg":format!("AI 模型：{}（思考强度 {}）", model, effort)})).await;
+    ai_emit_p(&app, &id, &tx, json!({"type":"step","msg":format!("AI 模型：{}（思考强度 {}）", model, effort)})).await;
 
     let system = format!("{}\n\n【引擎运行规则】\n{}\n\n【当前实例与硬件】\n{}",
         advisor::GUIDE, ai_engine_rules(), serde_json::to_string_pretty(&ctx_json).unwrap_or_default());
@@ -2337,7 +2356,7 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
         if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
         let r = match req.send().await {
             Ok(r) => r,
-            Err(e) => { ai_emit(&tx, json!({"type":"error","msg":format!("模型连接失败：{e}")})).await; return; }
+            Err(e) => { ai_emit_p(&app, &id, &tx, json!({"type":"error","msg":format!("模型连接失败：{e}")})).await; return; }
         };
         if r.status().is_success() { break r; }
         let code = r.status(); let text = r.text().await.unwrap_or_default();
@@ -2350,13 +2369,13 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
                 o.remove("reasoning_effort");
                 o.remove("chat_template_kwargs");
             }
-            ai_emit(&tx, json!({"type":"step","msg":"本地模型模板不支持 reasoning_effort，改用兼容模式重试…"})).await;
+            ai_emit_p(&app, &id, &tx, json!({"type":"step","msg":"本地模型模板不支持 reasoning_effort，改用兼容模式重试…"})).await;
             continue;
         }
-        ai_emit(&tx, json!({"type":"error","msg":format!("模型返回 {code}：{}", text.chars().take(300).collect::<String>())})).await;
+        ai_emit_p(&app, &id, &tx, json!({"type":"error","msg":format!("模型返回 {code}：{}", text.chars().take(300).collect::<String>())})).await;
         return;
     };
-    ai_emit(&tx, json!({"type":"step","msg":"模型开始分析（思考过程略过，只显示输出）…"})).await;
+    ai_emit_p(&app, &id, &tx, json!({"type":"step","msg":"模型开始分析（思考过程略过，只显示输出）…"})).await;
 
     let mut full = String::new();
     let mut buf = String::new();
@@ -2376,13 +2395,13 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
             if !reasoning_seen {
                 if let Some(_r) = delta["reasoning_content"].as_str() {
                     reasoning_seen = true;
-                    ai_emit(&tx, json!({"type":"thinking","msg":"模型思考中…"})).await;
+                    ai_emit_p(&app, &id, &tx, json!({"type":"thinking","msg":"模型思考中…"})).await;
                 }
             }
             if let Some(c) = delta["content"].as_str() {
                 if !c.is_empty() {
                     full.push_str(c);
-                    ai_emit(&tx, json!({"type":"delta","text": c})).await;
+                    ai_emit_p(&app, &id, &tx, json!({"type":"delta","text": c})).await;
                 }
             }
         }
@@ -2391,11 +2410,11 @@ async fn run_ai_tune(app: Arc<App>, id: String, body: Value,
     match parsed {
         Some(v) => {
             let cands: Vec<Value> = v["candidates"].as_array().cloned().unwrap_or_default();
-            ai_emit(&tx, json!({"type":"result","summary": v["summary"], "blind_spots": v["blind_spots"],
+            ai_emit_p(&app, &id, &tx, json!({"type":"result","summary": v["summary"], "blind_spots": v["blind_spots"],
                 "candidates": cands, "risks": v["risks"], "raw": full.chars().take(4000).collect::<String>()})).await;
         }
         None => {
-            ai_emit(&tx, json!({"type":"result","summary":"模型没有按 JSON 输出，已保留原文","candidates":[],
+            ai_emit_p(&app, &id, &tx, json!({"type":"result","summary":"模型没有按 JSON 输出，已保留原文","candidates":[],
                 "blind_spots":[],"risks":[],"raw": full.chars().take(6000).collect::<String>()})).await;
         }
     }
@@ -2786,7 +2805,8 @@ async fn api_deep_tune(State(app): State<Arc<App>>, AxPath(id): AxPath<String>, 
         let mut m = app.tune.lock().await;
         let cur = m.get(&id).cloned().unwrap_or(json!({}));
         if cur["phase"] == json!("running") { return Json(json!({"ok":true,"already":true})); }
-        m.insert(id.clone(), json!({"phase":"running","done":0,"total":0,"current":"基线测速","started":unix_secs(),"log":[]}));
+        let ai_log = cur.get("ai_log").cloned().unwrap_or(json!([]));
+        m.insert(id.clone(), json!({"phase":"running","done":0,"total":0,"current":"基线测速","started":unix_secs(),"log":[],"ai_log":ai_log,"ai_phase":"done"}));
     }
     let app2 = app.clone();
     let iid = id.clone();
