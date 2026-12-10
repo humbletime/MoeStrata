@@ -86,7 +86,7 @@ pub fn build(tool: &str, p: &Value) -> Result<(String, Vec<String>, String), Str
             }
             Ok(("python3".into(), vec!["tools/convert/convert.py".into(),
                 "--sections-from".into(), base, "--checkpoint".into(), ck,
-                "--dense-q6k".into(), "--out".into(), out], "/data/apps/basalt".into()))
+                "--nvfp4".into(), "--dense-q6k".into(), "--out".into(), out], "/data/apps/basalt".into()))
         }
         "ninfer_pack" => {
             let src = s("src_file"); let out = s("out_file"); let recipe = if s("recipe").is_empty() { "bonsai2_27b_ternary".into() } else { s("recipe") };
