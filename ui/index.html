@@ -5058,6 +5058,35 @@ async function renderEngines(){
   }
 }
 /* ---------- 模型市场 ---------- */
+async function convertQuickPick(toolId, key, input){
+  const isDir = ['src_dir','checkpoint'].includes(key);
+  const label = input.closest('label')?.querySelector('span')?.textContent || key;
+  let paths = [];
+  try{
+    const d = await j('/api/downloads');
+    (d.jobs||[]).forEach(x=>{ if(x.path) paths.push(x.path); });
+  }catch(e){}
+  try{
+    const d = await j('/api/instances');
+    (d.instances||[]).forEach(x=>{ if(x.model_file) paths.push(x.model_file); });
+  }catch(e){}
+  if(isDir){ paths = paths.map(p=>p.replace(/\/[^/]+$/,'')); paths.push('/data/models-moestrata/downloads/models'); }
+  paths = [...new Set(paths)].filter(p=>p && p.startsWith('/data/'));
+  paths.sort().reverse();
+  openSheet(`<h3>选择${isDir?'目录':'文件'} · ${esc(label)}</h3>
+    <div class="sub">双击下面一行直接填入；也可单击选中后再点关闭。</div>
+    <div style="max-height:52vh;overflow:auto;margin-top:10px">
+      ${paths.map(p=>`<div class="cv-pick" data-p="${esc(p)}" style="padding:8px 10px;border-bottom:1px solid var(--line-soft);cursor:pointer">
+        <div style="font-size:12px;color:var(--wx-text);word-break:break-all">${esc(p.split('/').pop()||p)}</div>
+        <div class="mut" style="font-size:10px;word-break:break-all">${esc(p)}</div></div>`).join('')||'<div class="mut" style="padding:12px">没有最近下载的模型，请先去模型市场/下载页。</div>'}
+    </div>
+    <div class="sheet-foot"><button class="btn" onclick="closeSheet()">关闭</button></div>`, 700);
+  document.querySelectorAll('.cv-pick').forEach(el=>{
+    el.onclick=()=>{ input.value=el.dataset.p; input.dispatchEvent(new Event('input',{bubbles:true})); document.querySelectorAll('.cv-pick').forEach(x=>x.style.background=''); el.style.background='var(--wx-soft)'; };
+    el.ondblclick=()=>{ input.value=el.dataset.p; closeSheet(); };
+  });
+}
+
 async function renderConvert(){
   $('#view').innerHTML = `<div class="page"><div class="page-head"><h1>格式转换</h1>
     <p class="lead">把开源社区的转换器内置进来：HF 权重 ⇄ GGUF ⇄ .basalt / .ninfer。转换在后台跑，日志实时看。</p></div>
@@ -5081,6 +5110,9 @@ async function renderConvert(){
         <span class="mut" id="cv_msg_${t.id}" style="align-self:center"></span></div>`
       :`<div class="mut">缺少：${esc(t.missing)}</div>`}</div>`).join('');
 
+  tools.forEach(t=>t.inputs.forEach(k=>{ const el=document.querySelector(`#cv_${t.id}_${k}`); if(!el) return;
+    el.title='双击选择最近下载/实例模型'; el.style.cursor='pointer';
+    el.ondblclick=()=>convertQuickPick(t.id,k,el); }));
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=async()=>{
     const id=b.dataset.run, t=tools.find(x=>x.id===id); if(!t) return;
     const body={tool:id};
