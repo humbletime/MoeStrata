@@ -4308,7 +4308,7 @@ fn strip_xml_tool_calls(text: &str) -> String {
 
 /// 团队成员带工作区工具的回合：自动执行 fs_write/fs_read 等，最多 4 轮，真正把文件写进工作区。
 async fn team_member_agent(app: &Arc<App>, ep: &(String, String, String), inst_id: &str, ws: &std::path::Path, system: &str, user: &str,
-    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, cid: &str, member: &str, nname: &str, effort: &str) -> Result<(String, u64), String> {
+    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>, cid: &str, member: &str, nname: &str, effort: &str, max_tokens: u64, thinking: bool) -> Result<(String, u64), String> {
     let tools = agent_tools("workspace", false);
     let mut msgs = vec![
         json!({"role": "system", "content": system}),
@@ -4318,12 +4318,12 @@ async fn team_member_agent(app: &Arc<App>, ep: &(String, String, String), inst_i
     let mut total: u64 = 0;
     for _ in 0..6 {
         let mut body = json!({"model": ep.1, "messages": msgs, "tools": tools, "tool_choice": "auto",
-            "max_tokens": 4096, "stream": false});
-        if effort == "off" {
+            "max_tokens": if max_tokens > 0 { max_tokens } else { 4096 }, "stream": false});
+        if effort == "off" || (!thinking && (effort.is_empty() || effort == "auto")) {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
-        } else if !effort.is_empty() && effort != "auto" {
+        } else {
             body["chat_template_kwargs"] = json!({"enable_thinking": true});
-            body["reasoning_effort"] = json!(effort);
+            body["reasoning_effort"] = json!(if effort.is_empty() || effort == "auto" { "medium" } else { effort });
         }
         let mut r = cli.post(&ep.0).json(&body);
         if !ep.2.is_empty() { r = r.header("Authorization", format!("Bearer {}", ep.2)); }
@@ -4604,7 +4604,14 @@ async fn team_run(app: Arc<App>, team: Value, user: String, msgs: Vec<Value>, re
                 "moestrata_team": {"phase": "member_start", "member": wn, "title": title}})).await;
             let iid = m["source"].as_str().and_then(|x| x.strip_prefix("local:")).unwrap_or("").to_string();
             let meff = m["effort"].as_str().unwrap_or("auto").to_string();
-            let (text, tok) = match team_member_agent(&app2, &ep, &iid, &wsb, &wsys, &prompt, &tx2, &cid2, wn, &name2, &meff).await {
+            let (mmax, mthink) = {
+                let list = app2.instances.lock().await;
+                match list.iter().find(|x| x.id == iid) {
+                    Some(x) => (x.max_tokens as u64, x.thinking),
+                    None => (4096, true),
+                }
+            };
+            let (text, tok) = match team_member_agent(&app2, &ep, &iid, &wsb, &wsys, &prompt, &tx2, &cid2, wn, &name2, &meff, mmax, mthink).await {
                 Ok(v) => v,
                 Err(_) => {
                     let (t, k) = team_verifier_stream(&ep, &cid2, &name2, wn, &wsys, &prompt, true, &tx2).await?;
@@ -5093,9 +5100,14 @@ async fn api_v1_chat(State(app): State<Arc<App>>, headers: HeaderMap, Json(mut b
             adv_reason: false, reasoning: false, effort: String::new(), max_tokens: body["max_tokens"].as_u64() };
         return chat_team(app.clone(), team, &req, false).await;
     }
-    let Some(inst) = pick_instance(&app, &wanted).await else {
+    let Some(mut inst) = pick_instance(&app, &wanted).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
     };
+    if body_has_image(&body) && (inst.vision == "off" || inst.vision.is_empty()) {
+        let list = app.instances.lock().await.clone();
+        if let Some(v) = pick_vision_instance(&list, &inst.id) { inst = v; }
+    }
+    apply_instance_defaults(&mut body, &inst, "auto");
     if inst.url.is_empty() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "实例没有地址"}))).into_response();
     }
@@ -5311,6 +5323,33 @@ async fn served_model(url: &str) -> Option<String> {
 
 
 /// 高级权限：只读文件 + MoeStrata 状态查询的工具
+fn body_has_image(body: &Value) -> bool {
+    body["messages"].as_array().map(|a| a.iter().any(|m| {
+        m["content"].as_array().map(|c| c.iter().any(|x| {
+            x["type"].as_str().map(|t| t == "image_url" || t == "image").unwrap_or(false)
+        })).unwrap_or(false)
+    })).unwrap_or(false)
+}
+
+fn apply_instance_defaults(body: &mut Value, inst: &Instance, effort: &str) {
+    if inst.max_tokens > 0 {
+        let cap = inst.max_tokens as u64;
+        let cur = body["max_tokens"].as_u64().unwrap_or(cap);
+        body["max_tokens"] = json!(cur.min(cap));
+    }
+    if effort == "off" || (!inst.thinking && effort == "auto") {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        body.as_object_mut().map(|o| { o.remove("reasoning_effort"); });
+    } else if inst.thinking && body.get("chat_template_kwargs").is_none() && body.get("reasoning_effort").is_none() {
+        body["chat_template_kwargs"] = json!({"enable_thinking": true});
+        body["reasoning_effort"] = json!("medium");
+    }
+}
+
+fn pick_vision_instance(list: &[Instance], exclude_id: &str) -> Option<Instance> {
+    list.iter().find(|x| x.id != exclude_id && !x.url.is_empty() && x.vision != "off" && !x.vision.is_empty()).cloned()
+}
+
 fn agent_tools(perm: &str, web: bool) -> Value {
     let mut t = vec![
         json!({"type":"function","function":{"name":"fs_list","description":"列出目录内容（限用户目录或 /data）",
@@ -5586,9 +5625,14 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
     let list = app.instances.lock().await.clone();
     let inst = list.iter().find(|x| x.id == req.instance)
         .or_else(|| list.iter().find(|x| !x.url.is_empty()));
-    let Some(inst) = inst else {
+    let Some(inst0) = inst else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "没有可用实例"}))).into_response();
     };
+    let mut inst = inst0.clone();
+    let body_for_img = json!({"messages": req.messages});
+    if body_has_image(&body_for_img) && (inst.vision == "off" || inst.vision.is_empty()) {
+        if let Some(v) = pick_vision_instance(&list, &inst.id) { inst = v; }
+    }
     let url = format!("{}/v1/chat/completions", inst.url.trim_end_matches('/'));
     // 引擎只认自己加载的模型名，实例 id 往往不一致，先问 /v1/models
     let served = served_model(&inst.url).await.unwrap_or_else(|| inst.id.clone());
@@ -5612,7 +5656,10 @@ async fn api_chat(State(app): State<Arc<App>>, Json(req): Json<ChatReq>) -> Resp
     } else if req.reasoning || req.adv_reason {
         body["chat_template_kwargs"] = json!({"enable_thinking": true});
         body["reasoning_effort"] = json!("high");
+    } else {
+        apply_instance_defaults(&mut body, &inst, &eff);
     }
+    apply_instance_defaults(&mut body, &inst, &eff);
     let cli = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().unwrap();
     let resp = match cli.post(&url).json(&body).send().await {
         Ok(r) => r,
