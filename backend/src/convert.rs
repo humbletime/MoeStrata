@@ -99,3 +99,45 @@ pub fn build(tool: &str, p: &Value) -> Result<(String, Vec<String>, String), Str
         other => Err(format!("没有这个工具：{other}")),
     }
 }
+
+/// 输出文件留空时，按源/基础包自动生成最终文件名和目录。
+pub fn suggest_out(tool: &str, p: &Value) -> Option<String> {
+    let s = |k: &str| p[k].as_str().unwrap_or("").trim().to_string();
+    let base_of = |path: &str| -> std::path::PathBuf {
+        let pp = std::path::Path::new(path);
+        if pp.is_file() { pp.parent().map(|x| x.to_path_buf()).unwrap_or_default() }
+        else { pp.to_path_buf() }
+    };
+    let sanitize = |n: &str| n.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect::<String>();
+    let stem_of = |path: &str| std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
+    let default_dir = std::path::PathBuf::from("/data/models-moestrata/converted");
+    let (dir, name) = match tool {
+        "hf2gguf" => {
+            let src = s("src_dir"); if src.is_empty() { return None; }
+            let ty = if s("outtype").is_empty() { "bf16".into() } else { s("outtype") };
+            let d = base_of(&src);
+            (d, format!("{}.{}.gguf", sanitize(&stem_of(&src)), sanitize(&ty)))
+        }
+        "gguf_quant" => {
+            let src = s("src_file"); if src.is_empty() { return None; }
+            let ty = if s("qtype").is_empty() { "Q4_K_M".into() } else { s("qtype") };
+            (base_of(&src), format!("{}.{}.gguf", sanitize(&stem_of(&src)), sanitize(&ty)))
+        }
+        "basalt_pack" => {
+            let src = s("src"); if src.is_empty() { return None; }
+            (base_of(&src), format!("{}.basalt", sanitize(&stem_of(&src))))
+        }
+        "basalt_nvfp4" => {
+            let base = s("base"); if base.is_empty() { return None; }
+            (base_of(&base), format!("{}-nvfp4.basalt", sanitize(&stem_of(&base))))
+        }
+        "ninfer_pack" => {
+            let src = s("src_file"); if src.is_empty() { return None; }
+            (base_of(&src), format!("{}.ninfer", sanitize(&stem_of(&src))))
+        }
+        _ => return None,
+    };
+    let dir = if dir.as_os_str().is_empty() || !dir.starts_with("/data") { default_dir } else { dir };
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join(name).to_string_lossy().to_string())
+}

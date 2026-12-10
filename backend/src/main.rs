@@ -776,8 +776,11 @@ async fn api_storage_move(Json(body): Json<Value>) -> Json<Value> {
 
 async fn api_convert_tools() -> Json<Value> { Json(convert::tools()) }
 
-async fn api_convert(Json(body): Json<Value>) -> Json<Value> {
+async fn api_convert(Json(mut body): Json<Value>) -> Json<Value> {
     let tool = body["tool"].as_str().unwrap_or("").to_string();
+    if body["out_file"].as_str().map(|x| x.trim().is_empty()).unwrap_or(true) {
+        if let Some(p) = convert::suggest_out(&tool, &body) { body["out_file"] = json!(p); }
+    }
     let (bin, args, cwd) = match convert::build(&tool, &body) {
         Ok(v) => v,
         Err(e) => return Json(json!({"ok": false, "say": e})),
@@ -795,7 +798,7 @@ async fn api_convert(Json(body): Json<Value>) -> Json<Value> {
         cwd, env, bin, args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "), log);
     match std::process::Command::new("sh").arg("-c").arg(&script).spawn() {
         Ok(ch) => Json(json!({"ok": true, "id": id, "pid": ch.id(), "log": log,
-            "say": format!("已开始转换，日志在 {log}")})),
+            "out_file": body["out_file"], "say": format!("已开始转换，日志在 {log}")})),
         Err(e) => Json(json!({"ok": false, "say": e.to_string()})),
     }
 }
@@ -803,6 +806,14 @@ async fn api_convert(Json(body): Json<Value>) -> Json<Value> {
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 fn now_ts() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
+
+async fn api_convert_suggest(Json(body): Json<Value>) -> Json<Value> {
+    let tool = body["tool"].as_str().unwrap_or("");
+    match convert::suggest_out(tool, &body) {
+        Some(p) => Json(json!({"ok": true, "out_file": p})),
+        None => Json(json!({"ok": false, "say": "还缺少源文件/基础包，先填前面的输入"})),
+    }
+}
 
 async fn api_convert_status(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let id = q.get("id").cloned().unwrap_or_default();
@@ -6014,6 +6025,7 @@ async fn main() -> Result<()> {
         .route("/api/storage", get(api_storage).post(api_storage_set))
         .route("/api/storage/move", post(api_storage_move))
         .route("/api/convert/tools", get(api_convert_tools))
+        .route("/api/convert/suggest", post(api_convert_suggest))
         .route("/api/convert", post(api_convert))
         .route("/api/convert/status", get(api_convert_status))
         .route("/api/download/settings", get(api_dl_settings).post(api_dl_settings_set))

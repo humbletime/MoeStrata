@@ -5098,7 +5098,7 @@ async function renderConvert(){
     const label={src_dir:'源目录（HF 权重）',src_file:'源文件',src:'源（目录或 .gguf）',out_file:'输出文件',
                  outtype:'输出类型（bf16/q8_0）',qtype:'量化类型（Q4_K_M…）',mmproj:'mmproj（可空）',recipe:'recipe',
                  base:'基础 .basalt 包',checkpoint:'NVFP4 checkpoint 目录',out_file:'输出文件'}[k]||k;
-    return `<label class="pf"><span>${label}</span><input id="cv_${t.id}_${k}" placeholder=""></label>`;
+    return `<label class="pf"><span>${label}</span><input id="cv_${t.id}_${k}" placeholder="${k==='out_file'?'留空自动生成最终文件（目录+文件名）':''}"></label>`;
   }).join('');
   $('#cv_list').innerHTML = tools.map(t=>`<div class="card">
     <h3 style="display:flex;gap:8px;align-items:center">${esc(t.name)}
@@ -5113,6 +5113,24 @@ async function renderConvert(){
   tools.forEach(t=>t.inputs.forEach(k=>{ const el=document.querySelector(`#cv_${t.id}_${k}`); if(!el) return;
     el.title='双击选择最近下载/实例模型'; el.style.cursor='pointer';
     el.ondblclick=()=>convertQuickPick(t.id,k,el); }));
+  tools.forEach(t=>{
+    const out=document.querySelector(`#cv_${t.id}_out_file`); if(!out) return;
+    const sync=async()=>{
+      if(out.value.trim() && !out.dataset.auto) return;
+      const body={tool:t.id};
+      t.inputs.forEach(k=>{ const el=document.querySelector(`#cv_${t.id}_${k}`); if(el) body[k]=el.value.trim(); });
+      try{
+        const r=await j('/api/convert/suggest',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        if(r.ok && r.out_file && (!out.value.trim() || out.dataset.auto)){ out.value=r.out_file; out.dataset.auto='1'; }
+      }catch(e){}
+    };
+    t.inputs.filter(k=>k!=='out_file').forEach(k=>{
+      const el=document.querySelector(`#cv_${t.id}_${k}`); if(!el) return;
+      el.addEventListener('change',sync); el.addEventListener('blur',sync);
+    });
+    out.oninput=()=>{ out.dataset.auto=''; };
+    sync();
+  });
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=async()=>{
     const id=b.dataset.run, t=tools.find(x=>x.id===id); if(!t) return;
     const body={tool:id};
