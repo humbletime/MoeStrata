@@ -429,51 +429,63 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
         // 国内 CDN 走系统 curl：Clash TUN 会把 reqwest 的域名解析成 198.18 假 IP 走代理，
         // curl 的 happy-eyeballs 会优先直连 IPv6，实测魔搭 10–17 MB/s。
         if (url.contains("modelscope.cn") || url.contains("hf-mirror.com")) && total > 0 {
-            let args = vec![
-                "-L".to_string(), "--fail".to_string(), "--retry".to_string(), "8".to_string(),
-                "--retry-delay".to_string(), "2".to_string(), "--connect-timeout".to_string(), "15".to_string(),
-                "--speed-time".to_string(), "45".to_string(), "--speed-limit".to_string(), "1024".to_string(),
-                "-C".to_string(), "-".to_string(), "-o".to_string(), part.to_string_lossy().to_string(),
-                real.to_string(),
-            ];
-            let mut child = match tokio::process::Command::new("curl").args(&args).spawn() {
-                Ok(c) => c,
-                Err(_) => {
-                    update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="系统没有 curl".into(); });
-                    return;
-                }
-            };
-            let mut last = std::time::Instant::now();
-            let mut last_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let mut attempts = 0u32;
             loop {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
-                if st == "cancelled" || st == "paused" {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    if st == "paused" { update(&jobs2, &id2, |j| j.say="已暂停（可继续）".into()); }
-                    return;
+                attempts += 1;
+                let args = vec![
+                    "-L".to_string(), "--fail".to_string(), "--retry".to_string(), "8".to_string(),
+                    "--retry-delay".to_string(), "2".to_string(), "--connect-timeout".to_string(), "15".to_string(),
+                    "--speed-time".to_string(), "45".to_string(), "--speed-limit".to_string(), "1024".to_string(),
+                    "-C".to_string(), "-".to_string(), "-o".to_string(), part.to_string_lossy().to_string(),
+                    real.to_string(),
+                ];
+                let mut child = match tokio::process::Command::new("curl").args(&args).spawn() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="系统没有 curl".into(); });
+                        return;
+                    }
+                };
+                let mut last = std::time::Instant::now();
+                let mut last_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
+                    if st == "cancelled" || st == "paused" {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        if st == "paused" { update(&jobs2, &id2, |j| j.say="已暂停（可继续）".into()); }
+                        return;
+                    }
+                    let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                    let dt = last.elapsed().as_secs_f64().max(0.1);
+                    let sp = (len.saturating_sub(last_len)) as f64 / dt;
+                    last = std::time::Instant::now(); last_len = len;
+                    update(&jobs2, &id2, |j| {
+                        j.done = len; j.speed_bps = sp;
+                        j.eta_s = if sp > 1.0 && total > len { (total - len) as f64 / sp } else { 0.0 };
+                    });
+                    if let Ok(Some(_status)) = child.try_wait() { break; }
                 }
                 let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-                let dt = last.elapsed().as_secs_f64().max(0.1);
-                let sp = (len.saturating_sub(last_len)) as f64 / dt;
-                last = std::time::Instant::now(); last_len = len;
+                if len >= total {
+                    let _ = tokio::fs::rename(&part, &dst).await;
+                    update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
+                        j.say = "完成（curl 直连）".into(); j.speed_bps = 0.0; j.eta_s = 0.0; });
+                    return;
+                }
+                let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
+                if st == "cancelled" || st == "paused" { return; }
+                if attempts >= 10 {
+                    update(&jobs2, &id2, |j| { j.state="failed".into();
+                        j.say = format!("连续 {} 次中断（{:.1}/{:.1} GiB），已保留断点", attempts, len as f64/1073741824.0, total as f64/1073741824.0); });
+                    return;
+                }
                 update(&jobs2, &id2, |j| {
-                    j.done = len; j.speed_bps = sp;
-                    j.eta_s = if sp > 1.0 && total > len { (total - len) as f64 / sp } else { 0.0 };
+                    j.say = format!("连接超时/中断，{:.1} GiB 已保留，3 秒后断点续传（第 {} 次）", len as f64/1073741824.0, attempts);
                 });
-                if let Ok(Some(_status)) = child.try_wait() { break; }
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            if len >= total {
-                let _ = tokio::fs::rename(&part, &dst).await;
-                update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
-                    j.say = "完成（curl 直连）".into(); j.speed_bps = 0.0; j.eta_s = 0.0; });
-            } else {
-                update(&jobs2, &id2, |j| { j.state="failed".into();
-                    j.say = format!("连接提前结束（{:.1}/{:.1} GiB），已保留断点", len as f64/1073741824.0, total as f64/1073741824.0); });
-            }
-            return;
         }
 
         // 单连接流式（无断点记录且不支持 Range 或很小）

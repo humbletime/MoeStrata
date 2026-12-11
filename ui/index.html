@@ -2122,7 +2122,7 @@ function openDownloads(){
           ${j.eta_s>1?(' · 剩 '+Math.round(j.eta_s)+'s'):''} ${j.mirror?(' · '+esc(j.mirror)):''}</div>
         <div class="dl-acts">
           ${j.state==='running'?`<button data-mp="${esc(j.id)}">暂停</button>`:''}
-          ${j.state==='paused'?`<button data-mr="${esc(j.id)}">继续</button>`:''}
+          ${(j.state==='paused'||j.state==='failed')?`<button data-mr="${esc(j.id)}">${j.state==='failed'?'重试续传':'继续'}</button>`:''}
           ${(j.state==='running'||j.state==='paused')?`<button data-mc="${esc(j.id)}">取消</button>`:''}
           ${j.state==='done'?`<button data-mj="${esc(j.name)}">迁移</button>`:''}
           ${j.state!=='running'?`<button data-md="${esc(j.id)}" data-mn="${esc(j.name)}">移除</button>`:''}
@@ -2159,7 +2159,7 @@ function dlRender(jobs){
       <div class="dl-meta">${j.state==='running'?`${pct}% · ${sp} · ${gb}`:j.state==='paused'?`已暂停 · ${pct}%`:j.state==='done'?'✓ 完成':(j.state==='cancelled'?'已取消':'失败')}</div>
       <div class="dl-acts">
         ${j.state==='running'?`<button data-pause="${esc(j.id)}">暂停</button>`:''}
-        ${j.state==='paused'?`<button data-resume="${esc(j.id)}">继续</button>`:''}
+        ${(j.state==='paused'||j.state==='failed')?`<button data-resume="${esc(j.id)}">${j.state==='failed'?'重试续传':'继续'}</button>`:''}
         ${(j.state==='running'||j.state==='paused')?`<button data-cancel="${esc(j.id)}">取消</button>`:''}
         ${j.state==='done'&&j.path?`<button data-dir="${esc(j.path)}">目录</button>`:''}
         ${j.state==='done'?`<button data-move="${esc(j.name)}">迁移</button>`:''}

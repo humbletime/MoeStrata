@@ -1065,8 +1065,8 @@ async fn api_download_resume(State(app): State<Arc<App>>, Json(body): Json<Value
     let id = body["id"].as_str().unwrap_or("").to_string();
     let job = { let m = app.jobs.lock().await; m.get(&id).cloned() };
     let Some(j) = job else { return Json(json!({"ok": false, "say": "没有这个任务"})); };
-    if j.state != "paused" { return Json(json!({"ok": false, "say": "任务没在暂停"})); }
-    if !j.live {
+    if j.state != "paused" && j.state != "failed" { return Json(json!({"ok": false, "say": "任务不在暂停/失败状态"})); }
+    if !j.live || j.state == "failed" {
         // 服务重启后记录还在、工作线程没了：按原 URL/目标目录重新拉起（.part 会续传）
         let mut url = j.url.clone();
         // 续传时重新探测：优先魔搭同名仓库（国内更快），保留 .part 分块
@@ -1085,7 +1085,7 @@ async fn api_download_resume(State(app): State<Arc<App>>, Json(body): Json<Value
                 .unwrap_or_else(|| assets::engine_dir().join(&j.engine))
         };
         assets::start_at(app.jobs.clone(), j.engine.clone(), rel, url, dest, Some(j.name.clone())).await;
-        return Json(json!({"ok": true, "say": "已重新开始（断点续传）"}));
+        return Json(json!({"ok": true, "say": "已从失败点继续（断点续传）"}));
     }
     let mut m = app.jobs.lock().await;
     if let Some(j) = m.get_mut(&id) { j.state = "running".into(); j.say = "继续下载".into(); }
