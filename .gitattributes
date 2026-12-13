@@ -1,2 +1,3 @@
 docs/screenshots/** linguist-generated=true
 shell/package-lock.json linguist-generated=true
+ui/index.html linguist-documentation=true
