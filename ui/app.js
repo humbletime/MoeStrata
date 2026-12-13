@@ -5058,3 +5058,5 @@ loadAll().then(()=>{
   setView(VIEW_META[h]?h:'chat', document.querySelector(`#nav button[data-v="${VIEW_META[h]?h:'chat'}"]`));
 });
 setInterval(loadAll, 20000);
+
+// 触发 GitHub linguist 重算（2026-12-13）
