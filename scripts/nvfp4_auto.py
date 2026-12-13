@@ -167,6 +167,24 @@ def inspect_ckpt(d: str) -> dict:
     return info
 
 
+def repo_safetensors(repo: str):
+    """仓库里的 .safetensors 文件名（用于下载完整性检查）。"""
+    try:
+        url = f"https://huggingface.co/api/models/{urllib.parse.quote(repo, safe='/')}?files=true"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "MoeStrata"}), timeout=15) as r:
+            d = json.load(r)
+        return [f.get("rfilename", "") for f in d.get("siblings", []) if f.get("rfilename", "").endswith(".safetensors")]
+    except Exception:
+        return []
+
+
+def missing_local(repo: str, d: str):
+    if not os.path.isdir(d):
+        return repo_safetensors(repo)
+    have = set(os.listdir(d))
+    return [n for n in repo_safetensors(repo) if os.path.basename(n) not in have]
+
+
 def find_bf16(name):
     seen = {}
     for q in (name, name + " BF16"):
@@ -265,13 +283,26 @@ def main():
     if a.dry_run:
         return
     os.makedirs(CKPT_ROOT, exist_ok=True)
+    clog = f"/data/apps/moestrata/convert/ckpt-{repo.replace('/','_')}.log"
+    t0 = time.time()
     if not os.path.isdir(ckpt) or not os.path.exists(os.path.join(ckpt, "config.json")):
         stage("下载 NVFP4 checkpoint")
-        t0 = time.time()
-        rc = run([HF, "download", repo, "--local-dir", ckpt], log=f"/data/apps/moestrata/convert/ckpt-{repo.replace('/','_')}.log")
+        rc = run([HF, "download", repo, "--local-dir", ckpt], log=clog)
         print(f"下载耗时 {time.time()-t0:.0f}s rc={rc}")
         if rc != 0:
             sys.exit("checkpoint 下载失败")
+    # 下载可能中断漏掉个别分片（例如 PLE/n-gram 表）；补齐后再转换，避免 basalt 报 no ngram_embedding
+    for _ in range(3):
+        miss = missing_local(repo, ckpt)
+        if not miss:
+            break
+        stage(f"补齐缺失分片: {', '.join(miss[:6])}")
+        rc = run([HF, "download", repo, "--local-dir", ckpt], log=clog)
+        if rc != 0:
+            break
+    miss = missing_local(repo, ckpt)
+    if miss:
+        sys.exit(f"checkpoint 仍缺文件: {', '.join(miss[:8])}；重跑 hf download 或换仓库")
     info = inspect_ckpt(ckpt)
     print(f"checkpoint 布局: {info.get('layout')} · 分片 {info.get('shards', 0)}（{info.get('shard_style')}）"
           + (f" · {info.get('model_type')} {info.get('layers', '?')}层/{info.get('experts', '?')}专家" if info.get("model_type") else ""))

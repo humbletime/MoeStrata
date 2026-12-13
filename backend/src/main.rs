@@ -774,17 +774,40 @@ async fn api_storage_move(Json(body): Json<Value>) -> Json<Value> {
     }
 }
 
-async fn api_convert_tools() -> Json<Value> { Json(convert::tools()) }
+/// 优先用 Python 的 convert_build.py（工具登记/argv/输出建议）；脚本不可用时回退内置 Rust，保证兼容。
+fn py_convert(args: &[&str]) -> Option<Value> {
+    let mut cands = vec![std::path::PathBuf::from("/data/apps/moestrata/scripts/convert_build.py")];
+    cands.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/convert_build.py"));
+    for script in cands {
+        if !script.is_file() { continue; }
+        let out = std::process::Command::new("python3").arg(script).args(args).output().ok()?;
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) { return Some(v); }
+        }
+    }
+    None
+}
+
+async fn api_convert_tools() -> Json<Value> {
+    match py_convert(&["--tools"]) { Some(v) => Json(v), None => Json(convert::tools()) }
+}
 
 async fn api_convert(Json(mut body): Json<Value>) -> Json<Value> {
     let tool = body["tool"].as_str().unwrap_or("").to_string();
     if body["out_file"].as_str().map(|x| x.trim().is_empty()).unwrap_or(true) {
         if let Some(p) = convert::suggest_out(&tool, &body) { body["out_file"] = json!(p); }
     }
-    let (bin, args, cwd) = match convert::build(&tool, &body) {
-        Ok(v) => v,
-        Err(e) => return Json(json!({"ok": false, "say": e})),
+    let built = py_convert(&["--build", "--tool", &tool, "--params", &body.to_string()]);
+    let (bin, args, cwd) = match built {
+        Some(v) => (v["bin"].as_str().unwrap_or("").to_string(),
+                    v["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default(),
+                    v["cwd"].as_str().unwrap_or("").to_string()),
+        None => match convert::build(&tool, &body) {
+            Ok(v) => v,
+            Err(e) => return Json(json!({"ok": false, "say": e})),
+        },
     };
+    if bin.is_empty() { return Json(json!({"ok": false, "say": "构建命令为空"})); }
     let dir = moe_home().join("convert"); let dir = dir.to_string_lossy().to_string();
     let _ = std::fs::create_dir_all(&dir);
     let id = format!("{}-{}", tool, (now_ts() as u64));
@@ -914,6 +937,11 @@ async fn api_convert_download_checkpoint(Json(body): Json<Value>) -> Json<Value>
 
 async fn api_convert_suggest(Json(body): Json<Value>) -> Json<Value> {
     let tool = body["tool"].as_str().unwrap_or("");
+    if let Some(v) = py_convert(&["--suggest", "--tool", tool, "--params", &body.to_string()]) {
+        if v["ok"].as_bool().unwrap_or(false) {
+            return Json(json!({"ok": true, "out_file": v["out_file"]}));
+        }
+    }
     match convert::suggest_out(tool, &body) {
         Some(p) => Json(json!({"ok": true, "out_file": p})),
         None => Json(json!({"ok": false, "say": "还缺少源文件/基础包，先填前面的输入"})),
