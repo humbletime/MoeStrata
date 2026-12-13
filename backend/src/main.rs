@@ -6190,6 +6190,8 @@ async fn main() -> Result<()> {
         .fallback_service(ui)
         .layer(CorsLayer::permissive())
         .layer(axum::middleware::from_fn(no_store))
+        // 放开请求体上限：DSH 等 OpenAI 兼容客户端每轮发全量历史，默认 2MB 会 413
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(app);
 
     let addr = std::env::var("MOESTRATA_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
