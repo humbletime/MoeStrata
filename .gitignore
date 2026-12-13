@@ -10,3 +10,7 @@ tuning/
 engines/
 models/
 downloads/
+backups/
+*.bak-*
+ui/*.bak*
+shell/*.bak*
