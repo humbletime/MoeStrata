@@ -7,6 +7,10 @@
 """
 import argparse, os, sys
 
+print("注意：llm-compressor/compressed-tensors 导出的是 weight_packed + weight_global_scale 布局，"
+      "basalt 的 checkpoint reader 只吃 NVIDIA ModelOpt 布局（weight + weight_scale + weight_scale_2，"
+      "分片名 model-NNNNN-of-NNNNN.safetensors）。自量化优先用 ModelOpt，或之后做命名/缩放适配。", flush=True)
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--out", required=True)

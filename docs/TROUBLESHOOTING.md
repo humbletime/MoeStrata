@@ -70,3 +70,43 @@ MoeStrata 的 `engines.rs::basalt_config` 已默认写入该字段。已有实�
 - MoeStrata 网关：`http://127.0.0.1:8788/v1`（OpenAI 兼容）。
 - 直连单实例：`http://127.0.0.1:<port>/v1`（如 Inkling 8084）。
 - 两种方式都应带上 `"fit-max-tokens": true` 的引擎配置，否则大 `max_tokens` 仍可能超窗。
+
+## 6. 模型转 NVFP4：条件、文件与自动化边界
+
+### 两条路线
+
+| 路线 | 输入 | 工具 | basalt 能读？ |
+| --- | --- | --- | --- |
+| A. 现成 checkpoint | NVIDIA ModelOpt NVFP4 checkpoint | `convert.py --sections-from BASE --checkpoint CKPT --out OUT` | ✅ |
+| B. 自量化 | BF16 原模型 + 校准数据 | ModelOpt / llm-compressor | 取决于布局 |
+
+### checkpoint 必须满足的布局（已实测）
+
+basalt 的 `tools/convert/checkpoint.py` 要求：
+
+- 分片名 `model-NNNNN-of-NNNNN.safetensors`（或 `tensors/` 下的 FP4-Local 布局）；
+- 专家张量 `model.language_model.layers.N.mlp.experts.K.{gate,up,down}_proj.weight`（U8 NVFP4 码）；
+- 配套 `.weight_scale`（UE4M3，每 16 值）、`.weight_scale_2`（F32）、`.input_scale`；
+- `config.json` 的 `model_type` / 层数 / 专家数与基础 `.basalt` 一致；
+- 基础包的词表必须与 checkpoint 一致，否则直接报错。
+
+实测对照：
+
+- `nvidia/Qwen3.8-Flash-Next-NVFP4`：`model-of` + ModelOpt 布局 → ✅（48 层 / 512 专家，匹配 `Qwen3.8-FN-UD-Q4_K_XL.basalt`）
+- `RadixArk/Qwen3.8-Flash-Next-NVFP4`：`layer-NNNNN-experts-*.safetensors` → ❌ basalt 找不到 `model-NNNNN-of-NNNNN` 分片
+- `kenwaylabs/Qwen4-35B-A3B-NVFP4`（llm-compressor）：`weight_packed` + `weight_global_scale`，无 `weight_scale_2` → ❌
+
+### convert.py 参数注意
+
+`--sections-from` + `--checkpoint` 路径下：
+
+- dense 默认 **Q6_K**，`--dense-q8-0` 切 Q8_0；
+- `--nvfp4` / `--dense-q6k` 属于 hy4flash（BF16 GGUF + `--hf-dir`）路径，在这里是 no-op；
+- 只允许 `--out --name --mtp-dense --dense-q8-0 --stream-shards --workers --force`。
+
+### MoeStrata 的自动化
+
+- `scripts/nvfp4_auto.py`：识别模型名 → HF 搜索 → **下载前探测仓库分片命名**（`model-of` / `layer-experts` / `fp4-local`）→ 下载 → 转换前再读 safetensors 头确认布局 → `convert.py`。
+- `--check` 只检查布局；`--dry-run` 只看计划；`--yes` 全自动。
+- 不兼容的 checkpoint 会在转换前直接退出并说明原因，不会白下载几十 GB。
+- 自量化（路线 B）需要 `nvidia-modelopt`（PyPI 有）或 `llm-compressor`；llm-compressor 输出要加适配层才能给 basalt 用，16G 卡跑 35B/100B 量化也不现实，所以默认走路线 A。

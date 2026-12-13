@@ -37,7 +37,7 @@ pub fn tools() -> Value {
             inputs: &["src", "out_file", "mmproj"],
             available: exists(basalt_conv), missing: if exists(basalt_conv) { "".into() } else { basalt_conv.into() } },
         Tool { id: "basalt_nvfp4", name: "NVFP4 加速包（50 系）", target: "basalt",
-            note: "从 NVIDIA 的 NVFP4 checkpoint 重建加速包：--sections-from 基础 .basalt + --dense-q6k；体积通常比原版小很多",
+            note: "从 NVIDIA ModelOpt 的 NVFP4 checkpoint 重建加速包：--sections-from 基础 .basalt + --checkpoint；dense 默认 Q6_K，--dense-q8-0 切 Q8_0。checkpoint 需 model-NNNNN-of-NNNNN 分片且张量为 weight/weight_scale/weight_scale_2（compressed-tensors 布局读不了）",
             inputs: &["base", "checkpoint", "out_file"],
             available: exists(basalt_conv), missing: if exists(basalt_conv) { "".into() } else { basalt_conv.into() } },
         Tool { id: "ninfer_pack", name: "GGUF → .ninfer v3", target: "ninfer",
@@ -84,9 +84,13 @@ pub fn build(tool: &str, p: &Value) -> Result<(String, Vec<String>, String), Str
             if base.is_empty() || ck.is_empty() || out.is_empty() {
                 return Err("要填基础 .basalt、NVFP4 checkpoint 目录和输出文件".into());
             }
-            Ok(("python3".into(), vec!["tools/convert/convert.py".into(),
+            // --sections-from + --checkpoint 路径：dense 默认 Q6_K，--dense-q8-0 切 Q8_0；
+            // --nvfp4/--dense-q6k 属于 hy4flash 路径，这里是 no-op，不要带。
+            let mut a = vec!["tools/convert/convert.py".to_string(),
                 "--sections-from".into(), base, "--checkpoint".into(), ck,
-                "--nvfp4".into(), "--dense-q6k".into(), "--out".into(), out], "/data/apps/basalt".into()))
+                "--out".into(), out];
+            if p["dense_q8"].as_bool().unwrap_or(false) { a.push("--dense-q8-0".into()); }
+            Ok(("python3".into(), a, "/data/apps/basalt".into()))
         }
         "ninfer_pack" => {
             let src = s("src_file"); let out = s("out_file"); let recipe = if s("recipe").is_empty() { "bonsai2_27b_ternary".into() } else { s("recipe") };
