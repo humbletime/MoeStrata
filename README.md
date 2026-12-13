@@ -6,13 +6,13 @@
 <p align="center"><b>本地大模型部署、调优与对话，一个桌面端全搞定</b></p>
 
 <p align="center">
-  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-win-x64-setup.exe">
+  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-win-x64-setup.exe">
     <img alt="Windows 下载" src="https://img.shields.io/badge/Windows-立即下载-7c6cff?style=for-the-badge&logo=windows11">
   </a>
-  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-linux-amd64.deb">
+  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-linux-amd64.deb">
     <img alt="Linux deb 下载" src="https://img.shields.io/badge/Linux-deb%20下载-4f8dff?style=for-the-badge&logo=linux&logoColor=white">
   </a>
-  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-linux-x86_64.AppImage">
+  <a href="https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-linux-x86_64.AppImage">
     <img alt="Linux AppImage 下载" src="https://img.shields.io/badge/Linux-AppImage-5b8def?style=for-the-badge&logo=linux&logoColor=white">
   </a>
   <a href="https://github.com/humbletime/MoeStrata/releases/latest">
@@ -73,9 +73,9 @@
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **Windows** | [MoeStrata-0.1.0-win-x64-setup.exe](https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-win-x64-setup.exe) | 安装向导可选目录，默认 C 盘用户目录；含桌面/开始菜单快捷方式与卸载 |
-| **Linux** | [.deb](https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-linux-amd64.deb) / [.AppImage](https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-linux-x86_64.AppImage) | `sudo apt install ./MoeStrata-*.deb` 或 `chmod +x *.AppImage && ./*.AppImage` |
-| **macOS** | [.dmg (arm64)](https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-mac-arm64.dmg) / [.zip](https://github.com/humbletime/MoeStrata/releases/download/v0.1.0/MoeStrata-0.1.0-mac-arm64.zip) | 未签名；首次右键打开，或 `xattr -dr com.apple.quarantine` |
+| **Windows** | [MoeStrata-0.1.1-win-x64-setup.exe](https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-win-x64-setup.exe) | 安装向导可选目录，默认 C 盘用户目录；含桌面/开始菜单快捷方式与卸载 |
+| **Linux** | [.deb](https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-linux-amd64.deb) / [.AppImage](https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-linux-x86_64.AppImage) | `sudo apt install ./MoeStrata-*.deb` 或 `chmod +x *.AppImage && ./*.AppImage` |
+| **macOS** | [.dmg (arm64)](https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-mac-arm64.dmg) / [.zip](https://github.com/humbletime/MoeStrata/releases/download/v0.1.1/MoeStrata-0.1.1-mac-arm64.zip) | 未签名；首次右键打开，或 `xattr -dr com.apple.quarantine` |
 
 Windows 模型默认下载到安装目录的 `models\`（下载文件在 `models\downloads`），可用 `MOESTRATA_MODELS_DIR` 覆盖。
 
