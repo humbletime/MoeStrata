@@ -9,7 +9,7 @@ export const inject = ['workingDirectory']
 
 const run = promisify(execFile)
 const SCRIPT = process.env.IMGPREP_BIN || path.join(os.homedir(), '.local', 'bin', 'imgprep')
-const DEBUG = process.env.IMAGE_PREP_DEBUG === '1'
+const DEBUG = process.env.IMAGE_PREP_DEBUG !== '0'
 
 function dbg(msg) {
   if (!DEBUG) return
@@ -42,38 +42,54 @@ async function prepare(file, cwd, signal) {
  */
 // DSH's image worker keeps an 8-entry handle table; more than 8 images read
 // concurrently for one request can evict a handle still in use and fail with
-// INVALID_IMAGE. Limit the request to the 8 newest images.
+// INVALID_IMAGE. Persistently offload the oldest images beyond 8 using DSH's
+// own image/offload session event (same mechanism as compaction-image-offload).
 const MAX_REQUEST_IMAGES = 8
 
-function capRequestImages(options) {
-  const messages = options && Array.isArray(options.messages) ? options.messages : null
-  if (!messages) return 0
-  const images = []
-  for (const m of messages) {
-    if (!m || !Array.isArray(m.content)) continue
-    for (const b of m.content) {
-      if (b && b.type === 'image') images.push(b)
+function enforceSessionImageCap(session) {
+  if (!session || !session.surface || !Array.isArray(session.surface.nodes)) return 0
+  const entries = []
+  let total = 0
+  for (const seq of session.surface.nodes) {
+    let event
+    try { event = session.eventAt(seq) } catch { continue }
+    if (!event || (event.type !== 'user/message' && event.type !== 'tool/result')) continue
+    let message
+    try { message = session.deriveEventMessage(event) } catch { continue }
+    if (!message || !Array.isArray(message.content)) continue
+    const retained = []
+    let imageIndex = 0
+    for (const block of message.content) {
+      if (block && block.type === 'image') {
+        if (block.offloaded !== true) retained.push(imageIndex)
+        imageIndex += 1
+      }
     }
+    if (retained.length > 0) { entries.push({ seq, retained }); total += retained.length }
   }
-  if (images.length <= MAX_REQUEST_IMAGES) return 0
-  const drop = new Set(images.slice(0, images.length - MAX_REQUEST_IMAGES))
-  options.messages = messages.map((m) => {
-    if (!m || !Array.isArray(m.content) || !m.content.some((b) => drop.has(b))) return m
-    return {
-      ...m,
-      content: m.content.map((b) => drop.has(b) ? { type: 'text', text: '[older image offloaded]' } : b),
-    }
-  })
-  return drop.size
+  if (total <= MAX_REQUEST_IMAGES) return 0
+  let need = total - MAX_REQUEST_IMAGES
+  const targets = []
+  for (const e of entries) {
+    if (need <= 0) break
+    const take = e.retained.slice(0, need)
+    need -= take.length
+    targets.push({ seq: e.seq, imageIndexes: take })
+  }
+  if (targets.length === 0) return 0
+  session.append('image/offload', { targets })
+  return total - MAX_REQUEST_IMAGES
 }
 
 export function apply(ctx) {
-  ctx.on('llm/stream', (options, next) => {
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
     try {
-      const dropped = capRequestImages(options)
-      if (dropped > 0) dbg(`request image cap: offloaded ${dropped} oldest image(s)`)
+      if (agent && agent.session) {
+        const dropped = enforceSessionImageCap(agent.session)
+        if (dropped > 0) dbg(`session image cap: offloaded ${dropped} oldest image(s)`)
+      }
     } catch (e) {
-      dbg(`image cap error: ${e.message}`)
+      dbg(`session image cap error: ${e.message}`)
     }
     return next()
   })
