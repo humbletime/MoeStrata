@@ -1043,6 +1043,19 @@ function renderInst(){
 function renderRight(){ /* 旧右侧栏已并入实例面板 */ }
 function hidePanel(){ $('#panel').classList.remove('open'); PANEL.id=''; renderInst(); }
 
+function kvOptions(engine, name){
+  const e=String(engine||'').toLowerCase(), n=String(name||'').toLowerCase();
+  if(e==='basalt'){
+    if(n.includes('deepseek')) return ['fp8','fp16'];
+    if(n.includes('inkling')) return ['fp16','fp8'];
+    if(n.includes('qwen4')) return ['fp16','int8','q4_0','nvfp4','k8v4','k8v5'];
+    if(n.includes('qwen3.8')||n.includes('flash-next')) return ['fp16','int8','q4_0','k8v4'];
+    if(n.includes('27b')) return ['fp16','int8','nvfp4'];
+    return ['fp16','int8','q4_0','nvfp4','k8v4','k8v5','fp8'];
+  }
+  if(e==='llamacpp'||e==='prism'||e==='ikllamacpp') return ['int8','q8_0','q4_0'];
+  return ['int8','fp8','fp16','q4_0','q8_0','nvfp4','k8v4','k8v5'];
+}
 function openInstPanel(id){
   const m = INST.find(x=>x.id===id); if(!m) return;
   const h = m.health || {};
@@ -1062,7 +1075,7 @@ function openInstPanel(id){
     <div class="pf-grid">
       ${field('上下文','ctx',m.ctx?fmtSize(m.ctx):'','text','placeholder="64k / 65536" class="numk"')}
       ${field('最大输出','max_tokens',m.max_tokens?fmtSize(m.max_tokens):'','text','placeholder="8k / 8192" class="numk"')}
-      ${sel('KV 量化','kv',m.kv||'int8',['int8','fp8','fp16','q4_0','q8_0'])}
+      ${sel('KV 量化','kv',m.kv||'int8',kvOptions(m.engine,m.name))}
       ${field('显卡','gpu',m.gpu||'gpu0','text')}
       ${field('ncmoe（专家留内存层数，-1=自动）','ncmoe',m.ncmoe??-1,'number','min="-1"')}
       ${field('批大小 batch','batch',m.batch||1024,'number','min="1"')}
@@ -1286,7 +1299,7 @@ async function openInstance(id){
     box.innerHTML=`<div class="pf-grid">
       ${f('上下文','ctx',m0.ctx?fmtSize(m0.ctx):'','text','placeholder="64k"')}
       ${f('最大输出','max_tokens',m0.max_tokens?fmtSize(m0.max_tokens):'','text','placeholder="8k"')}
-      ${sel('KV 量化','kv',m0.kv||'int8',['int8','fp8','fp16','q4_0','q8_0'])}
+      ${sel('KV 量化','kv',m0.kv||'int8',kvOptions(m0.engine,m0.name))}
       ${f('显卡','gpu',m0.gpu||'gpu0')}
       ${f('ncmoe','ncmoe',m0.ncmoe??-1,'number','min="-1"')}
       ${f('批大小 batch','batch',m0.batch||1024,'number','min="1"')}
