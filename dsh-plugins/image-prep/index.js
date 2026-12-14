@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const name = 'image-prep'
-export const inject = ['workingDirectory']
+export const inject = ['workingDirectory', 'attachments']
 
 const run = promisify(execFile)
 const SCRIPT = process.env.IMGPREP_BIN || path.join(os.homedir(), '.local', 'bin', 'imgprep')
@@ -81,7 +81,41 @@ function enforceSessionImageCap(session) {
   return total - MAX_REQUEST_IMAGES
 }
 
+// The image worker caches uploaded source bytes by handle (8 entries) and evicts
+// the oldest handle on upload. When more than eight distinct images are in flight
+// (one request, or several sessions sharing the host), an in-use handle can be
+// evicted mid-pipeline and Sharp reports "image worker: source bytes are no longer
+// available" as INVALID_IMAGE. Re-upload and re-run the pipeline on that error.
+const IMAGE_METHODS = ['validateImage', 'saveImage', 'saveImages', 'readImage', 'readImageRequest']
+function patchAttachmentRetries(store) {
+  if (!store || store.__imageRetryPatched) return
+  store.__imageRetryPatched = true
+  for (const method of IMAGE_METHODS) {
+    const original = store[method]
+    if (typeof original !== 'function') continue
+    store[method] = async function retried(...args) {
+      let last
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        try {
+          return await original.apply(this, args)
+        } catch (error) {
+          last = error
+          if (error?.code !== 'INVALID_IMAGE') throw error
+          dbg(`retry ${method} #${attempt}: ${error.message} | ${error.cause?.message ?? ''}`)
+          await new Promise((resolve) => setTimeout(resolve, 30 * attempt))
+        }
+      }
+      throw last
+    }
+  }
+}
+
 export function apply(ctx) {
+  try {
+    patchAttachmentRetries(ctx.attachments)
+  } catch (e) {
+    dbg(`attachment retry patch failed: ${e.message}`)
+  }
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     try {
       if (agent && agent.session) {
