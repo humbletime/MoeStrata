@@ -1076,7 +1076,8 @@ function openInstPanel(id){
       ${field('上下文','ctx',m.ctx?fmtSize(m.ctx):'','text','placeholder="64k / 65536" class="numk"')}
       ${field('最大输出','max_tokens',m.max_tokens?fmtSize(m.max_tokens):'','text','placeholder="8k / 8192" class="numk"')}
       ${sel('KV 量化','kv',m.kv||'int8',kvOptions(m.engine,m.name))}
-      ${field('显卡','gpu',m.gpu||'gpu0','text')}
+      ${field('显卡','gpu',m.gpu||'gpu0','text','placeholder="gpu0 / dual / 0,1"')}
+      ${sel('显卡模式','gpu_mode',m.gpu_mode||'peer',['peer','split','tensor'])}
       ${field('ncmoe（专家留内存层数，-1=自动）','ncmoe',m.ncmoe??-1,'number','min="-1"')}
       ${field('批大小 batch','batch',m.batch||1024,'number','min="1"')}
       ${field('微批 ubatch','ubatch',m.ubatch||256,'number','min="1"')}
@@ -1109,7 +1110,7 @@ function openInstPanel(id){
       ctx:+g('ctx')||undefined, max_tokens:+g('max_tokens')||undefined,
       ctx: parseSize(g('ctx'), 0) || undefined,
       max_tokens: parseSize(g('max_tokens'), 0) || undefined,
-      kv:g('kv'), gpu:g('gpu'), ncmoe:+g('ncmoe'), batch:+g('batch')||undefined,
+      kv:g('kv'), gpu:g('gpu'), gpu_mode:g('gpu_mode')||'peer', ncmoe:+g('ncmoe'), batch:+g('batch')||undefined,
       ubatch:+g('ubatch')||undefined, threads:+g('threads'), ram_keep_gib:+g('ram_keep_gib'),
       resident_gib:+g('resident_gib'), vision:(document.querySelector('#pf_vision_on')?.checked? (document.querySelector('#pf_vision_dev')?.value||'dynamic'):'off'), thinking:!!document.querySelector('#pf_thinking')?.checked,
     };
@@ -1300,7 +1301,8 @@ async function openInstance(id){
       ${f('上下文','ctx',m0.ctx?fmtSize(m0.ctx):'','text','placeholder="64k"')}
       ${f('最大输出','max_tokens',m0.max_tokens?fmtSize(m0.max_tokens):'','text','placeholder="8k"')}
       ${sel('KV 量化','kv',m0.kv||'int8',kvOptions(m0.engine,m0.name))}
-      ${f('显卡','gpu',m0.gpu||'gpu0')}
+      ${f('显卡','gpu',m0.gpu||'gpu0','text','placeholder="gpu0 / dual / 0,1"')}
+      ${sel('显卡模式','gpu_mode',m0.gpu_mode||'peer',['peer','split','tensor'])}
       ${f('ncmoe','ncmoe',m0.ncmoe??-1,'number','min="-1"')}
       ${f('批大小 batch','batch',m0.batch||1024,'number','min="1"')}
       ${f('微批 ubatch','ubatch',m0.ubatch||256,'number','min="1"')}
@@ -1324,7 +1326,7 @@ async function openInstance(id){
     bindSizeCombo(box.querySelector('#ip_max_tokens'), SIZE_OUT_PRESETS);
     const gg=k=>{ const el=box.querySelector('#ip_'+k); return el? el.value.trim():''; };
     const collect=()=>({ctx:parseSize(gg('ctx'),0)||undefined, max_tokens:parseSize(gg('max_tokens'),0)||undefined,
-      kv:gg('kv'), gpu:gg('gpu'), ncmoe:+gg('ncmoe'), batch:+gg('batch')||undefined,
+      kv:gg('kv'), gpu:gg('gpu'), gpu_mode:gg('gpu_mode')||'peer', ncmoe:+gg('ncmoe'), batch:+gg('batch')||undefined,
       ubatch:+gg('ubatch')||undefined, threads:+gg('threads')||undefined,
       ram_keep_gib:+gg('ram_keep_gib')||0, resident_gib:+gg('resident_gib')||0,
       vision:(document.querySelector('#ip_vision_on')?.checked? (document.querySelector('#ip_vision_dev')?.value||'dynamic'):'off'), thinking:!!document.querySelector('#ip_thinking')?.checked, memory_table:gg('memory_table')||'auto'});

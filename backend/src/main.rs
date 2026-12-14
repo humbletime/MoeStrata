@@ -3264,7 +3264,7 @@ async fn api_instances(State(app): State<Arc<App>>) -> Json<Value> {
         out.push(json!({
             "started": started,
             "id": m.id, "name": m.name, "engine": m.engine, "url": m.url, "model": m.model_file,
-            "port": m.port, "ctx": m.ctx, "maxTokens": m.max_tokens, "gpu": m.gpu, "gpu_mode": m.gpu_mode,
+            "port": m.port, "ctx": m.ctx, "max_tokens": m.max_tokens, "maxTokens": m.max_tokens, "gpu": m.gpu, "gpu_mode": m.gpu_mode,
             "kv": m.kv, "ncmoe": m.ncmoe, "batch": m.batch, "ubatch": m.ubatch, "threads": m.threads,
             "flash_attn": m.flash_attn, "thinking": m.thinking, "vision": m.vision,
             "resident_gib": m.resident_gib, "ram_keep_gib": m.ram_keep_gib,
