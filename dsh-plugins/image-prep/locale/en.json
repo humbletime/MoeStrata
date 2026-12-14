@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Image prep",
+    "description": "Normalises every image read through imgprep (stable-size wait, decode check, resize to 1600px PNG), so malformed or oversized images no longer fail the turn.",
+    "detail": "docs/DETAIL.md"
+  }
+}

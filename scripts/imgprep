@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""把任意图片整理成 DSH 一定能读的 PNG：等写盘结束 → 校验 → 缩到 ≤1600 长边。
+用法: imgprep <图片路径> [--max-side N] [--out DIR]  → 输出现成 PNG 路径"""
+import os, sys, time, hashlib, tempfile
+from PIL import Image
+
+def stable_size(p, tries=40, gap=0.25):
+    """等文件大小连续两次一致，避免读到截图还没写完的半截文件。"""
+    last = -1
+    for _ in range(tries):
+        try:
+            s = os.path.getsize(p)
+        except FileNotFoundError:
+            time.sleep(gap); continue
+        if s == last and s > 0:
+            return s
+        last = s
+        time.sleep(gap)
+    return last
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        print("用法: imgprep <图片路径> [--max-side N] [--out DIR]", file=sys.stderr); return 2
+    src = os.path.abspath(os.path.expanduser(args[0]))
+    side = 1600
+    outdir = None
+    salvage = "--salvage" in sys.argv
+    for i, a in enumerate(sys.argv):
+        if a == "--max-side" and i + 1 < len(sys.argv): side = int(sys.argv[i + 1])
+        if a == "--out" and i + 1 < len(sys.argv): outdir = sys.argv[i + 1]
+    if not os.path.exists(src):
+        print(f"[imgprep] 文件不存在: {src}", file=sys.stderr); return 1
+    size = stable_size(src)
+    if not size:
+        print(f"[imgprep] 文件为空或一直没写完: {src}", file=sys.stderr); return 1
+    try:
+        im = Image.open(src)
+        im.load()                      # 真正解码，半截 PNG 会在这里抛错
+    except Exception as e:
+        if salvage:
+            try:
+                from PIL import ImageFile
+                ImageFile.LOAD_TRUNCATED_IMAGES = True
+                im = Image.open(src)
+                im.load()
+                print(f"[imgprep] 已按截断图片抢救: {src}", file=sys.stderr)
+            except Exception as e2:
+                print(f"[imgprep] 解码失败（{type(e2).__name__}: {e2}）: {src} 大小 {size}B", file=sys.stderr)
+                return 1
+        else:
+            print(f"[imgprep] 解码失败（{type(e).__name__}: {e}）: {src} 大小 {size}B", file=sys.stderr)
+            return 1
+    w, h = im.size
+    if max(w, h) > side:
+        k = side / max(w, h)
+        im = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+    im = im.convert("RGB")
+    outdir = outdir or os.path.join(tempfile.gettempdir(), "imgprep")
+    os.makedirs(outdir, exist_ok=True)
+    tag = hashlib.sha1(f"{src}:{os.path.getmtime(src)}".encode()).hexdigest()[:8]
+    out = os.path.join(outdir, f"{os.path.splitext(os.path.basename(src))[0]}-{tag}.png")
+    im.save(out, "PNG")
+    print(out)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

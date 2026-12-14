@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "图片预处理",
+    "description": "每次 read_image 前自动用 imgprep 等写盘、校验解码并缩成 ≤1600px PNG，避免损坏/超大图片导致整轮失败。",
+    "detail": "docs/DETAIL.md"
+  }
+}
