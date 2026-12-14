@@ -120,6 +120,7 @@ const __SHELL = `<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hid
                   <option value="medium">思考·中</option>
                   <option value="high">思考·高</option>
                   <option value="xhigh">思考·极高</option>
+                  <option value="max">思考·最大（max）</option>
                 </select>
                 <button class="btn xs" id="advPerm" title="高级权限：模型可只读访问 /data 与家目录，并查询 MoeStrata 状态">高级</button>
                 <button class="inst-chip" id="instChip" title="选择实例">
@@ -2407,6 +2408,7 @@ function teamSheet(id){
               <option value="medium" ${m.effort==='medium'?'selected':''}>思考·中</option>
               <option value="high" ${m.effort==='high'?'selected':''}>思考·高</option>
               <option value="xhigh" ${m.effort==='xhigh'?'selected':''}>思考·极高</option>
+              <option value="max" ${m.effort==='max'?'selected':''}>思考·最大</option>
             </select>
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--wx-sub)">分工占比
               <input type="range" min="0" max="100" step="5" data-weight="${i}" value="${wt}" class="wx-range" style="width:96px;--p:${wt}%">
@@ -4518,7 +4520,7 @@ async function deepTune(id){
           <label class="field"><span>AI 模型</span><select id="dt_ai_model"></select></label>
           <label class="field"><span>思考强度</span><select id="dt_ai_effort">
             <option value="low">low</option><option value="medium">medium</option>
-            <option value="high" selected>high（默认）</option><option value="xhigh">xhigh</option>
+            <option value="high" selected>high（默认）</option><option value="xhigh">xhigh</option><option value="max">max</option>
             <option value="off">off</option></select></label>
           <label class="field"><span>网络搜索</span>
             <div style="height:34px;display:flex;align-items:center"><label class="ck"><input type="checkbox" id="dt_ai_web" checked><span>允许联网检索</span></label></div></label>
