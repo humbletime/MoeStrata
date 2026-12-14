@@ -2261,9 +2261,10 @@ async fn ai_emit_p(app: &Arc<App>, id: &str, tx: &tokio::sync::mpsc::Sender<Resu
         } else {
             base["ai_log"] = json!([v]);
         }
-        base["ai_phase"] = json!(match v["type"].as_str().unwrap_or("") {
-            "result" => "done", "error" => "failed", _ => "running"
-        });
+        let kind = v["type"].as_str().unwrap_or("");
+        base["ai_phase"] = json!(match kind { "result" => "done", "error" => "failed", _ => "running" });
+        // AI 阶段结束后把 phase 标成 ai_done：否则 api_deep_tune 会误判“正在运行”而直接返回 already
+        if kind == "result" || kind == "error" { base["phase"] = json!("ai_done"); }
         m.insert(id.to_string(), base);
     }
     ai_emit(tx, v).await;
