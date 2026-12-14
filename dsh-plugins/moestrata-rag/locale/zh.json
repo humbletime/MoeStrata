@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "本地 RAG 知识库",
+    "description": "把本地文档、笔记和代码索引进 SQLite 全文库，Agent 可用 rag_index / rag_search / rag_stats 检索。",
+    "detail": "docs/DETAIL.md"
+  }
+}

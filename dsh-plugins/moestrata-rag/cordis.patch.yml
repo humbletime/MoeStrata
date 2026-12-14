@@ -1,0 +1,10 @@
+- insert:
+    - id: moestrata-rag-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: moestrata_rag
+        transport: stdio
+        command: python3
+        args:
+          - /home/qianzhe/moestrata/scripts/dsh_rag_mcp.py
+        failOnStartupError: false

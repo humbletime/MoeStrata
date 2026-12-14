@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Local RAG knowledge base",
+    "description": "Indexes local documents and code into a SQLite full-text store and lets the agent search them (rag_index / rag_search / rag_stats).",
+    "detail": "docs/DETAIL.md"
+  }
+}
