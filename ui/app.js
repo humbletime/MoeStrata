@@ -435,7 +435,7 @@ async function mkDetail(id){
       sub.innerHTML=`${esc(it.author)} · 点赞 ${heatText(it.likes)||'—'} · 更新 ${esc(dayText(it.updated))}${it.vlm?' · 视觉模型':''}`;
       const fl=(it.files||[]).slice(0,10);
       box.querySelector('#mk_files').innerHTML = fl.length? fl.map(f=>`<div class="mk-file">
-        <b title="${esc(f.name)}">${esc(f.name.length>34? f.name.slice(0,32)+'…' : f.name)}</b>
+        <b title="${esc(f.name)}">${esc(f.name)}</b>
         <span>${f.gb>=0.01? f.gb.toFixed(2)+' GiB' : Math.round(f.bytes/1024)+' KiB'}</span>
         <button class="btn sm" data-mdl="${esc(f.name)}">下载</button></div>`).join('')
         : '<div class="mut">仓库没有列出文件</div>';
