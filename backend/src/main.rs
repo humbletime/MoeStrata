@@ -1050,10 +1050,10 @@ fn hf_parts(u: &str) -> Option<(String, String)> {
 }
 
 async fn modelscope_url(repo: &str, file: &str) -> Option<(String, u64)> {
-    let cli = reqwest::Client::builder().timeout(Duration::from_secs(15))
-        .user_agent("MoeStrata/0.4").build().ok()?;
     for rev in ["main", "master"] {
         let cand = format!("https://modelscope.cn/models/{repo}/resolve/{rev}/{file}");
+        // 与下载器同款客户端：魔搭域名绕过 Clash TUN 假 IP，强制直连
+        let cli = assets::client_for(&cand, 15);
         if let Ok(r) = cli.get(&cand).header("Range", "bytes=0-0").send().await {
             if r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                 let total = r.headers().get("content-range").and_then(|v| v.to_str().ok())
@@ -3721,9 +3721,8 @@ async fn api_ms_token_get() -> Json<Value> {
 }
 
 /// 给 HF 仓库文件找可用源。优先级：魔搭 > HuggingFace > hf-mirror。
-async fn hf_sources(repo: &str, file: &str) -> Vec<(String, String)> {
-    let cli = reqwest::Client::builder().timeout(Duration::from_secs(12))
-        .user_agent("MoeStrata/0.4").build().unwrap();
+/// 返回 (可用源列表, 只是网络抖动没探通的源名)——抖动的源不该被当成「不存在」。
+async fn hf_sources(repo: &str, file: &str) -> (Vec<(String, String)>, Vec<String>) {
     let enc = |x: &str| urlencoding(x);
     let cands = vec![
         ("modelscope".to_string(), format!("https://modelscope.cn/models/{repo}/resolve/main/{}", enc(file)), 3),
@@ -3732,32 +3731,52 @@ async fn hf_sources(repo: &str, file: &str) -> Vec<(String, String)> {
         ("huggingface".to_string(), format!("https://huggingface.co/{repo}/resolve/main/{}", enc(file)), 1),
     ];
     let mut ok: Vec<(i32, String, String)> = vec![];
+    let mut flaky: Vec<String> = vec![];
     for (name, url, rank) in cands {
-        let r = cli.get(&url).header("Range", "bytes=0-0").send().await;
-        if let Ok(resp) = r {
-            if !(resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT) { continue; }
-            let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-            if ct.contains("text/html") || ct.contains("application/json") { continue; }
-            let len = resp.headers().get("content-range").and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit('/').next().and_then(|x| x.parse::<u64>().ok()))
-                .or_else(|| resp.headers().get("content-length").and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())).unwrap_or(0);
-            if len == 0 { continue; }
-            ok.push((rank, name, url));
+        // 与下载器同款客户端：魔搭/hf-mirror 绕过 Clash TUN 假 IP 直连；自建客户端会超时导致「找不到源」
+        let cli = assets::client_for(&url, 15);
+        let mut got_ok = false;
+        let mut transport = false;
+        // hf-mirror 会 308 到 huggingface.co，链路瞬断（SSL/超时）很常见：连探 3 次再下结论
+        for _try in 0..3 {
+            match cli.get(&url).header("Range", "bytes=0-0").send().await {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::FORBIDDEN
+                        || st == reqwest::StatusCode::UNAUTHORIZED { transport = false; break; }
+                    if !(st.is_success() || st == reqwest::StatusCode::PARTIAL_CONTENT) { continue; }
+                    let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+                    if ct.contains("text/html") || ct.contains("application/json") { continue; }
+                    let len = resp.headers().get("content-range").and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.rsplit('/').next().and_then(|x| x.parse::<u64>().ok()))
+                        .or_else(|| resp.headers().get("content-length").and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok())).unwrap_or(0);
+                    if len == 0 { continue; }
+                    got_ok = true; break;
+                }
+                Err(_) => { transport = true; tokio::time::sleep(Duration::from_millis(800)).await; }
+            }
         }
+        if got_ok { ok.push((rank, name, url)); }
+        else if transport { flaky.push(name); }
     }
     ok.sort_by(|a, b| b.0.cmp(&a.0));
     let mut out: Vec<(String, String)> = vec![];
     let mut seen = std::collections::HashSet::new();
     for (_, n, u) in ok { if seen.insert(n.clone()) { out.push((n, u)); } }
-    out
+    (out, flaky)
 }
 
 async fn api_model_download(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Json<Value> {
     let repo = body["repo"].as_str().unwrap_or("").to_string();
     let file = body["file"].as_str().unwrap_or("").to_string();
     if repo.is_empty() || file.is_empty() { return Json(json!({"ok": false, "say": "缺 repo/file"})); }
-    let srcs = hf_sources(&repo, &file).await;
+    let (mut srcs, flaky) = hf_sources(&repo, &file).await;
+    if srcs.is_empty() && flaky.iter().any(|h| h.contains("hf-mirror") || h.contains("huggingface")) {
+        // 源是真实存在的，只是探测瞬间网络抖动（SSL/超时）：仍建任务，下载器会断点重试直到链路恢复
+        srcs.push(("hf-mirror（网络抖动，下载器自动重试）".to_string(),
+            format!("https://hf-mirror.com/{repo}/resolve/main/{}", urlencoding(&file))));
+    }
     if srcs.is_empty() { return Json(json!({"ok": false, "say": "找不到可用下载源（大小校验不一致或无权限）"})); }
     let best = srcs[0].clone();
     let id = assets::start(app.jobs.clone(), "models".into(), file.clone(), best.1.clone()).await;
@@ -6094,7 +6113,7 @@ async fn main() -> Result<()> {
         instances: Mutex::new(load_instances()),
         children: Mutex::new(HashMap::new()),
         vers: Arc::new(Mutex::new(HashMap::new())),
-        jobs: assets::load_jobs(),
+        jobs: { assets::reap_stale_dl_procs(); assets::load_jobs() },
         tune: Mutex::new(HashMap::new()),
         speed: Mutex::new(load_speed()),
     });

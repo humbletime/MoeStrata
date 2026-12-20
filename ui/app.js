@@ -725,13 +725,15 @@ function openDownloads(){
     if(!jobs.length){ box.innerHTML='<div class="empty-inline">暂无下载任务</div>'; return; }
     box.innerHTML=jobs.map(j=>{
       const pct=j.total?Math.round(j.done*100/j.total):(j.state==='done'?100:0);
+      const zh = j.state==='running'?'下载中':j.state==='paused'?'已暂停':j.state==='done'?'完成':j.state==='cancelled'?'已取消':'失败';
       return `<div class="dl-item" style="border-bottom:1px solid var(--line-soft)">
         <div class="dl-top"><span class="dl-name" title="${esc(j.name)}">${esc(j.name)}</span>
-          <span class="dl-meta">${j.state}</span></div>
+          <span class="dl-meta">${zh}</span></div>
         <div class="dl-bar"><i style="width:${pct}%"></i></div>
-        <div class="dl-meta">${pct}% · ${(j.done/1073741824).toFixed(2)}/${(j.total/1073741824).toFixed(2)} GiB
+        <div class="dl-meta">${j.total?`${pct}% · ${(j.done/1073741824).toFixed(2)}/${(j.total/1073741824).toFixed(2)} GiB`:`已下 ${(j.done/1073741824).toFixed(2)} GiB（大小未知）`}
           ${j.speed_bps?(' · '+(j.speed_bps/1048576).toFixed(1)+' MiB/s'):''}
-          ${j.eta_s>1?(' · 剩 '+Math.round(j.eta_s)+'s'):''} ${j.mirror?(' · '+esc(j.mirror)):''}</div>
+          ${j.eta_s>1?(' · 剩 '+(j.eta_s<60?Math.round(j.eta_s)+' 秒':Math.round(j.eta_s/60)+' 分钟')):''} ${j.mirror?(' · '+esc(j.mirror)):''}
+          ${j.state==='failed'?(' · '+esc(j.say||'')):''}</div>
         <div class="dl-acts">
           ${j.state==='running'?`<button data-mp="${esc(j.id)}">暂停</button>`:''}
           ${(j.state==='paused'||j.state==='failed')?`<button data-mr="${esc(j.id)}">${j.state==='failed'?'重试续传':'继续'}</button>`:''}
@@ -763,12 +765,15 @@ function dlRender(jobs){
     const pct = j.total? Math.round(j.done*100/j.total) : (j.state==='done'?100:0);
     const sp = j.speed_bps? (j.speed_bps/1048576).toFixed(1)+' MiB/s':'';
     const gb = j.total? (j.total/1073741824).toFixed(2)+' GiB':(j.done/1073741824).toFixed(2)+' GiB';
+    const runMeta = j.total
+      ? `${pct}% · ${sp||'连接中'} · ${(j.done/1073741824).toFixed(2)}/${gb}${j.eta_s>2?` · 剩 ${j.eta_s<60?Math.round(j.eta_s)+' 秒':Math.round(j.eta_s/60)+' 分钟'}`:''}`
+      : `${sp||'连接中'} · 已下 ${gb}（大小未知）`;
     const short = j.name.length>26? j.name.slice(0,24)+'…' : j.name;
     return `<div class="dl-item">
       <div class="dl-top"><span class="dl-name" title="${esc(j.name)}">${esc(short)}</span>
         ${j.state==='running'?`<button class="dl-x" data-cancel="${esc(j.id)}" title="取消">✕</button>`:''}</div>
       <div class="dl-bar"><i style="width:${pct}%"></i></div>
-      <div class="dl-meta">${j.state==='running'?`${pct}% · ${sp} · ${gb}`:j.state==='paused'?`已暂停 · ${pct}%`:j.state==='done'?'✓ 完成':(j.state==='cancelled'?'已取消':'失败')}</div>
+      <div class="dl-meta">${j.state==='running'?runMeta:j.state==='paused'?`已暂停 · ${j.total?pct+'%':''}`:j.state==='done'?'✓ 完成':(j.state==='cancelled'?'已取消':`失败 · ${esc(j.say||'')}`)}</div>
       <div class="dl-acts">
         ${j.state==='running'?`<button data-pause="${esc(j.id)}">暂停</button>`:''}
         ${(j.state==='paused'||j.state==='failed')?`<button data-resume="${esc(j.id)}">${j.state==='failed'?'重试续传':'继续'}</button>`:''}
@@ -1547,8 +1552,10 @@ async function dlsJobs(){
         </div>
       </div>
       <div class="dl-pb"><i style="width:${pct}%"></i></div>
-      <div class="dl-st">${pct}% · ${(j.done/1073741824).toFixed(2)}/${(j.total/1073741824).toFixed(2)} GiB
-        ${j.speed_bps?(' · '+(j.speed_bps/1048576).toFixed(1)+' MiB/s'):''}${j.state!=='running'?' · '+j.state:''}</div>
+      <div class="dl-st">${j.total?`${pct}% · ${(j.done/1073741824).toFixed(2)}/${(j.total/1073741824).toFixed(2)} GiB`:`已下 ${(j.done/1073741824).toFixed(2)} GiB${j.state==='running'?'（大小未知）':''}`}
+        ${j.speed_bps?(' · '+(j.speed_bps/1048576).toFixed(1)+' MiB/s'):''}
+        ${j.state==='running'&&j.eta_s>1?(' · 剩 '+(j.eta_s<60?Math.round(j.eta_s)+' 秒':Math.round(j.eta_s/60)+' 分钟')):''}
+        ${j.state==='done'?' · ✓ 完成':j.state==='cancelled'?' · 已取消':j.state==='paused'?' · 已暂停':j.state==='failed'?(' · 失败 · '+esc(j.say||'')):''}</div>
       <div class="dl-btns">
         ${j.state==='running'?`<button class="btn xs" data-p="${esc(j.id)}">暂停</button>`:''}
         ${j.state==='paused'?`<button class="btn xs" data-r="${esc(j.id)}">继续</button>`:''}

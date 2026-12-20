@@ -184,11 +184,9 @@ impl Default for Cfg {
         Cfg {
             mirrors: vec![
                 "".into(),
-                "https://ghfast.top/".into(),
                 "https://gh-proxy.com/".into(),
+                "https://ghfast.top/".into(),
                 "https://ghproxy.net/".into(),
-                "https://gh.llkk.cc/".into(),
-                "https://github.moeyy.xyz/".into(),
             ],
             threads: 16,
             chunk_mb: 16,
@@ -214,7 +212,7 @@ pub fn save_cfg(c: &Cfg) -> std::io::Result<()> {
 }
 
 /// 国内源（魔搭 / hf-mirror）强制直连，不走任何代理；其余源才按下载设置走代理
-fn client_for(url: &str, timeout: u64) -> reqwest::Client {
+pub(crate) fn client_for(url: &str, timeout: u64) -> reqwest::Client {
     let cfg = load_cfg();
     let domestic = url.contains("modelscope.cn") || url.contains("hf-mirror.com");
     let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout))
@@ -260,6 +258,68 @@ fn wrap(mirror: &str, url: &str) -> String {
     if mirror.is_empty() { url.to_string() } else { format!("{mirror}{url}") }
 }
 
+/// GitHub 加速镜像只对 GitHub 链接有意义：套在 hf-mirror/魔搭/HF 源上只会拼出错误地址
+fn mirrorable(url: &str) -> bool {
+    let host = url.split('/').nth(2).unwrap_or("");
+    host == "github.com" || host.ends_with(".github.com") || host.ends_with("githubusercontent.com")
+}
+
+/// 落盘改名前的拒收检查：死镜像/停放域名常以 200 返回 HTML 页，曾把 1.7KB 网页当模型判「完成」
+fn sniff_reject(path: &std::path::Path, expect_total: u64) -> Option<String> {
+    use std::io::Read;
+    let size = match std::fs::metadata(path) { Ok(m) => m.len(), Err(_) => return Some("下载文件不存在".into()) };
+    if size == 0 { return Some("下载文件为空".into()); }
+    let Ok(mut f) = std::fs::File::open(path) else { return None };
+    let mut buf = [0u8; 640];
+    let Ok(n) = f.read(&mut buf) else { return None };
+    let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+    let t = head.trim_start();
+    if t.starts_with("<!doctype html") || t.starts_with("<html") || t.starts_with("<head")
+        || (t.starts_with("<?xml") && size < 64 * 1024) {
+        return Some("收到的内容是网页/错误页，不是模型文件（源失效或被劫持）".into());
+    }
+    if expect_total == 0 && size < 1024 { return Some("收到的内容过小，疑似不是文件".into()); }
+    None
+}
+
+/// 直连不通时逐个探测本地代理口能否拉通这个 URL（Clash 常见混合端口）；返回第一个可用的
+async fn probe_proxies(url: &str) -> Option<String> {
+    let cfgp = load_cfg().proxy;
+    let mut cands: Vec<String> = vec![];
+    if !cfgp.is_empty() { cands.push(cfgp); }
+    for p in ["http://127.0.0.1:7890", "http://127.0.0.1:7897", "http://127.0.0.1:10809",
+              "http://127.0.0.1:1080", "http://127.0.0.1:8118"] {
+        if !cands.iter().any(|x| x == p) { cands.push(p.to_string()); }
+    }
+    for px in cands {
+        let out = tokio::process::Command::new("curl")
+            .args(["-x", &px, "-L", "-r", "0-0", "--max-time", "12", "-s",
+                   "-o", "/dev/null", "-w", "%{http_code}", url])
+            .output().await;
+        if let Ok(o) = out {
+            let code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if o.status.success() && (code == "200" || code == "206") { return Some(px); }
+        }
+    }
+    None
+}
+
+/// 经代理探一次 Range 拿文件总大小（直连链路不通时 total 一直是 0，界面没法显示进度）
+async fn probe_total_via(proxy: &str, url: &str) -> u64 {
+    let out = match tokio::process::Command::new("curl")
+        .args(["-x", proxy, "-L", "-r", "0-0", "--max-time", "12", "-s", "-D", "-",
+               "-o", "/dev/null", url])
+        .output().await { Ok(o) => o, Err(_) => return 0 };
+    let head = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    for line in head.lines() {
+        let l = line.trim();
+        if l.starts_with("content-range:") {
+            if let Some(t) = l.rsplit('/').next().and_then(|x| x.trim().parse::<u64>().ok()) { return t; }
+        }
+    }
+    0
+}
+
 /// 每个镜像拉 2 MB 测吞吐（5 s 超时），返回 MB/s
 async fn probe_one(client: &reqwest::Client, mirror: &str, url: &str) -> f64 {
     let u = wrap(mirror, url);
@@ -268,6 +328,9 @@ async fn probe_one(client: &reqwest::Client, mirror: &str, url: &str) -> f64 {
         .header("User-Agent", "MoeStrata/0.2").send().await;
     let Ok(r) = resp else { return 0.0 };
     if !r.status().is_success() { return 0.0; }
+    // 停放的死域名会对任意路径 200 回一小段 HTML；按「响应是二进制 + 拿够字节」双门槛剔除
+    let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+    if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") { return 0.0; }
     let mut got: u64 = 0;
     let mut stream = r.bytes_stream();
     use futures_util::StreamExt;
@@ -275,6 +338,7 @@ async fn probe_one(client: &reqwest::Client, mirror: &str, url: &str) -> f64 {
         got += b.len() as u64;
         if got >= 2 * 1024 * 1024 { break; }
     }
+    if got < 512 * 1024 { return 0.0; }
     let secs = t0.elapsed().as_secs_f64().max(0.01);
     (got as f64 / 1_048_576.0) / secs
 }
@@ -318,7 +382,9 @@ fn cache() -> &'static tokio::sync::Mutex<HashMap<String, (String, std::time::In
 }
 
 async fn best_mirror(url: &str, cfg: &Cfg) -> String {
-    if !cfg.auto { return cfg.mirror.clone(); }
+    if !cfg.auto { return if mirrorable(url) { cfg.mirror.clone() } else { String::new() }; }
+    // hf-mirror/魔搭/HF 等源套 GitHub 代理只会拿到错误页，一律直连
+    if !mirrorable(url) { return String::new(); }
     let host = url.split('/').nth(2).unwrap_or("github.com").to_string();
     {
         let c = cache().lock().await;
@@ -350,6 +416,12 @@ async fn best_mirror(url: &str, cfg: &Cfg) -> String {
 
 fn update<F: FnOnce(&mut Job)>(jobs: &Jobs, id: &str, f: F) {
     if let Ok(mut m) = jobs.try_lock() { if let Some(j) = m.get_mut(id) { f(j); } }
+}
+
+/// systemd KillMode=process 只杀主进程：服务重启会留下孤儿下载 curl 继续写 part 文件。
+/// worker curl 都带 MoeStrata-download UA 指纹，启动/重新拉起前按指纹回收。
+pub fn reap_stale_dl_procs() {
+    let _ = std::process::Command::new("pkill").args(["-f", "MoeStrata-download"]).status();
 }
 
 pub async fn start(jobs: Jobs, engine: String, name_raw: String, url: String) -> String {
@@ -395,9 +467,12 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v["total"].as_u64()).unwrap_or(0);
 
-        // HEAD 拿大小与 Range 支持
-        let head = tokio::time::timeout(Duration::from_secs(10),
-            cli.head(&real).header("User-Agent", "MoeStrata/0.2").send()).await.ok().and_then(|r| r.ok());
+        // 国内/HF 源的 HEAD 常被重定向卡住（hf-mirror 308 到 huggingface.co 再不通），跳过 HEAD 直接 Range GET 探大小
+        let domestic = url.contains("modelscope.cn") || url.contains("hf-mirror.com") || url.contains("huggingface.co");
+        let head = if domestic { None } else {
+            tokio::time::timeout(Duration::from_secs(10),
+                cli.head(&real).header("User-Agent", "MoeStrata/0.2").send()).await.ok().and_then(|r| r.ok())
+        };
         let (mut total, mut ranges) = match head {
             Some(h) => {
                 let len = h.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -426,19 +501,36 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
         }
         update(&jobs2, &id2, |j| j.total = total);
 
-        // 国内 CDN 走系统 curl：Clash TUN 会把 reqwest 的域名解析成 198.18 假 IP 走代理，
-        // curl 的 happy-eyeballs 会优先直连 IPv6，实测魔搭 10–17 MB/s。
-        if (url.contains("modelscope.cn") || url.contains("hf-mirror.com")) && total > 0 {
+        // 国内/HF 源走系统 curl：Clash TUN 会把 reqwest 的域名解析成 198.18 假 IP 走代理，
+        // curl 的 happy-eyeballs 会优先直连 IPv6，实测魔搭 10–17 MB/s；断点续传不依赖提前拿到 total
+        if domestic {
+            let t_budget = std::time::Instant::now();
             let mut attempts = 0u32;
+            let mut proxy_arg: Option<String> = None;
+            // 连续零增长的拉取次数：中途断流（已下一大半后链路挂掉）也要能触发代理回退
+            let mut stale = 0u32;
             loop {
                 attempts += 1;
+                let attempt_start_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                // 上一代服务可能留有写同一个 part 的孤儿 curl（KillMode=process 不杀子进程）：按 part 路径精确回收
+                {
+                    let part_path = part.to_string_lossy().to_string();
+                    // 锚定 ^curl：只命中下载子进程本身，避免 pkill -f 误伤命令行里出现过该路径的无关进程
+                    let pat = format!("^curl .*-o {part_path}");
+                    let _ = std::process::Command::new("pkill").args(["-f", &pat]).status();
+                }
                 let args = vec![
                     "-L".to_string(), "--fail".to_string(), "--retry".to_string(), "8".to_string(),
                     "--retry-delay".to_string(), "2".to_string(), "--connect-timeout".to_string(), "15".to_string(),
                     "--speed-time".to_string(), "45".to_string(), "--speed-limit".to_string(), "1024".to_string(),
+                    "-A".to_string(), "MoeStrata-download".to_string(),
                     "-C".to_string(), "-".to_string(), "-o".to_string(), part.to_string_lossy().to_string(),
                     real.to_string(),
                 ];
+                let args: Vec<String> = match &proxy_arg {
+                    Some(px) => { let mut v = args.clone(); v.insert(1, px.clone()); v.insert(1, "--proxy".to_string()); v }
+                    None => args,
+                };
                 let mut child = match tokio::process::Command::new("curl").args(&args).spawn() {
                     Ok(c) => c,
                     Err(_) => {
@@ -448,13 +540,16 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                 };
                 let mut last = std::time::Instant::now();
                 let mut last_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                let mut exit: Option<std::process::ExitStatus> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(600)).await;
                     let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
                     if st == "cancelled" || st == "paused" {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        if st == "paused" { update(&jobs2, &id2, |j| j.say="已暂停（可继续）".into()); }
+                        // 这个分支退出后没有存活 worker：必须 live=false，让「继续」走重新拉起路径，
+                        // 否则 resume 只翻状态、进度永远冻结
+                        if st == "paused" { update(&jobs2, &id2, |j| { j.say="已暂停（可继续）".into(); j.live=false; j.speed_bps=0.0; }); }
                         return;
                     }
                     let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -464,27 +559,63 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                     update(&jobs2, &id2, |j| {
                         j.done = len; j.speed_bps = sp;
                         j.eta_s = if sp > 1.0 && total > len { (total - len) as f64 / sp } else { 0.0 };
+                        // 断流重试后又跑起来了：把过期的「源暂时不通」提示换掉，不误导用户
+                        if sp > 65536.0 && (j.say.starts_with("源暂时不通") || j.say.starts_with("直连不通")) {
+                            j.say = if j.proxy { "已走代理续传".to_string() } else { "直连恢复，继续下载".to_string() };
+                        }
                     });
-                    if let Ok(Some(_status)) = child.try_wait() { break; }
+                    if let Ok(Some(st)) = child.try_wait() { exit = Some(st); break; }
                 }
+                if exit.is_none() { exit = child.wait().await.ok(); }
                 let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-                if len >= total {
+                // curl 退出码 0 = 正常结束；33 = -C - 发现文件已完整
+                let code = exit.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                let complete = (total > 0 && len >= total) || (total == 0 && (code == 0 || code == 33));
+                if complete {
+                    if let Some(why) = sniff_reject(&part, total) {
+                        let _ = std::fs::remove_file(&part);
+                        update(&jobs2, &id2, |j| { j.state="failed".into(); j.speed_bps = 0.0;
+                            j.say = format!("{why}，已拒收；请重试或换源"); });
+                        return;
+                    }
                     let _ = tokio::fs::rename(&part, &dst).await;
-                    update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
+                    update(&jobs2, &id2, |j| { j.done = total.max(len); j.state="done".into(); j.path = dst.display().to_string();
                         j.say = "完成（curl 直连）".into(); j.speed_bps = 0.0; j.eta_s = 0.0; });
                     return;
                 }
                 let st = jobs2.lock().await.get(&id2).map(|j| j.state.clone()).unwrap_or_default();
                 if st == "cancelled" || st == "paused" { return; }
-                if attempts >= 10 {
+                stale = if len == attempt_start_len { stale + 1 } else { 0 };
+                // 跨境链路（hf-mirror→HF）常整段不通：按时间预算持续自动重试，链路恢复即自动续传
+                if t_budget.elapsed() > Duration::from_secs(4 * 3600) {
                     update(&jobs2, &id2, |j| { j.state="failed".into();
-                        j.say = format!("连续 {} 次中断（{:.1}/{:.1} GiB），已保留断点", attempts, len as f64/1073741824.0, total as f64/1073741824.0); });
+                        j.say = if total > 0 {
+                            format!("网络中断超 4 小时（{:.1}/{:.1} GiB），已保留断点；点「重试续传」继续", len as f64/1073741824.0, total as f64/1073741824.0)
+                        } else {
+                            format!("网络中断超 4 小时（已下 {:.1} GiB），已保留断点；点「重试续传」继续", len as f64/1073741824.0)
+                        }; });
                     return;
                 }
+                let back = (3 * attempts as u64).min(90);
                 update(&jobs2, &id2, |j| {
-                    j.say = format!("连接超时/中断，{:.1} GiB 已保留，3 秒后断点续传（第 {} 次）", len as f64/1073741824.0, attempts);
+                    j.say = format!("源暂时不通，已自动重试 {} 次（等待 {} 分 {} 秒），保留 {:.2} GiB，{} 秒后继续重试",
+                        attempts, t_budget.elapsed().as_secs()/60, t_budget.elapsed().as_secs()%60,
+                        len as f64/1073741824.0, back);
                 });
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                // 直连断/中途断流：连续两次零增长就探测本地代理口，找到能拉通的走代理续传
+                if stale >= 2 && proxy_arg.is_none() {
+                    update(&jobs2, &id2, |j| { j.say = "直连不通，正在探测本地代理（Clash 等）能否拉通该源…".into(); });
+                    if let Some(px) = probe_proxies(&url).await {
+                        proxy_arg = Some(px.clone());
+                        let t = if total == 0 { probe_total_via(&px, &url).await } else { 0 };
+                        update(&jobs2, &id2, |j| { j.proxy = true;
+                            if t > 0 { j.total = t; }
+                            j.say = format!("直连不通，已自动改走代理 {}", px); });
+                        stale = 0;
+                        if t > 0 { continue; }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(back)).await;
             }
         }
 
@@ -495,6 +626,17 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                 update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="连接失败".into(); });
                 return;
             };
+            // 镜像挂了/域名被停放时会以 200 返回网页；先验状态码与内容类型，别把网页写成模型
+            let status = r.status();
+            let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+            if !status.is_success() {
+                update(&jobs2, &id2, |j| { j.state="failed".into(); j.say = format!("源返回 HTTP {}，请重试或换源", status.as_u16()); });
+                return;
+            }
+            if ct.contains("text/html") || ct.contains("application/json") {
+                update(&jobs2, &id2, |j| { j.state="failed".into(); j.say="源返回的是网页/错误页而非文件，请换源或重试".into(); });
+                return;
+            }
             let Ok(mut f) = tokio::fs::File::create(&part).await else { return; };
             use tokio::io::AsyncWriteExt;
             let mut stream = r.bytes_stream();
@@ -520,10 +662,18 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                 }
             }
             let _ = f.flush().await;
+            drop(f);
             let written = counter.load(Ordering::Relaxed);
+            update(&jobs2, &id2, |j| { j.done = written; });
             if total > 0 && written < total {
                 update(&jobs2, &id2, |j| { j.state="failed".into();
                     j.say = format!("连接提前结束（{:.1}/{:.1} GiB），已保留断点", written as f64/1073741824.0, total as f64/1073741824.0); });
+                return;
+            }
+            if let Some(why) = sniff_reject(&part, total) {
+                let _ = std::fs::remove_file(&part);
+                update(&jobs2, &id2, |j| { j.state="failed".into(); j.speed_bps = 0.0;
+                    j.say = format!("{why}，已拒收；请重试或换源"); });
                 return;
             }
             let _ = tokio::fs::rename(&part, &dst).await;
@@ -655,7 +805,7 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
         let _ = std::fs::write(&meta, json!({"total": total, "done": maskv}).to_string());
         let ok_all = maskv.iter().all(|x| *x);
         let avg = done_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
-        if ok_all {
+        if ok_all && sniff_reject(&part, total).is_none() {
             let _ = std::fs::rename(&part, &dst);
             let _ = std::fs::remove_file(&meta);
             update(&jobs2, &id2, |j| { j.done = total; j.state="done".into(); j.path = dst.display().to_string();
@@ -673,7 +823,8 @@ pub async fn start_at(jobs: Jobs, engine: String, name_raw: String, url: String,
                            "-A", "MoeStrata/0.2", "-o"]).arg(&fb).arg(target.as_str())
                     .status().await;
                 let size = std::fs::metadata(&fb).map(|m| m.len()).unwrap_or(0);
-                if st.map(|s| s.success()).unwrap_or(false) && (total == 0 || size == total) { ok = true; break; }
+                if st.map(|s| s.success()).unwrap_or(false) && (total == 0 || size == total)
+                    && sniff_reject(&fb, total).is_none() { ok = true; break; }
                 let _ = std::fs::remove_file(&fb);
             }
             if ok {

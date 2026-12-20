@@ -110,3 +110,22 @@ basalt 的 `tools/convert/checkpoint.py` 要求：
 - `--check` 只检查布局；`--dry-run` 只看计划；`--yes` 全自动。
 - 不兼容的 checkpoint 会在转换前直接退出并说明原因，不会白下载几十 GB。
 - 自量化（路线 B）需要 `nvidia-modelopt`（PyPI 有）或 `llm-compressor`；llm-compressor 输出要加适配层才能给 basalt 用，16G 卡跑 35B/100B 量化也不现实，所以默认走路线 A。
+
+## 7. 模型下载：不显示进度 / 假「完成」/ 断点续传不触发
+
+**症状（2026-12-20 实例）**：下载 `Mistral-5-Nano-95B-A7B-Preview-MXFP4.basalt`（真实 54.0 GiB）只显示 1689 字节就变「完成」，无进度、不续传。
+
+**真实原因链**（已全部修复）：
+1. GitHub 加速镜像域名 `gh.llkk.cc` 过期被停放，对**任意路径**返回 `200 + 1689B Cloudflare 停放页 HTML`，测速反而被判「最快」。
+2. 镜像拼接不分来源：GitHub 代理被硬拼到 `hf-mirror.com` 的 URL 上（`gh.llkk.cc/https://hf-mirror.com/...`）。
+3. HEAD 探测失败时 `total=0`，单连接分支不校验 HTTP 状态码/Content-Type，把 HTML 写进目标文件后判「完成」。
+4. 一旦判「完成」，UI 不再显示进度，也不给续传入口。
+
+**修复后的行为**：
+- GitHub 代理只对 GitHub 链接生效；hf-mirror/魔搭/HF 一律直连（`mirrorable()`）。
+- 测速要求「响应是二进制且实拿 ≥512KB」，停放页/错误页直接 0 分剔除（`probe_one`）。
+- 所有完成路径改名前做内容嗅探（`sniff_reject`）：HTML/错误页/过小文件一律拒收并置 `failed`，附原因。
+- hf-mirror/魔搭/HF 走系统 curl：断线自动重试到 4 小时预算（指数退避 ≤90s），链路恢复自动 `-C -` 续传；UI 实时显示已重试次数与保留量。
+- **直连不通时自动探测本地代理**（7890/7897/10809/1080/8118，优先下载设置里填的代理）；探测到可用代理就改走代理续传并补探总大小，任务显示「已自动改走代理 …」。
+
+**hf-mirror 行为注意**：它会不定期在「302 直接转 HF CDN（可用）」和「308 甩回 huggingface.co（国内常不通）」之间切换；下载器持续重试即可等到可用窗口，不必手动干预。「换源」按钮会尝试魔搭同名仓库（有镜像时国内直连更快）。
